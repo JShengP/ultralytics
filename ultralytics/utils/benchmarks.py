@@ -51,7 +51,6 @@ from ultralytics import RTDETR, YOLO, YOLOE, YOLOWorld
 from ultralytics.cfg import TASK2DATA, TASK2METRIC
 from ultralytics.data.utils import check_det_dataset, convert_ndjson_to_yolo_if_needed
 from ultralytics.engine.exporter import export_formats
-from ultralytics.nn.modules import Segment26
 from ultralytics.utils import (
     ARM64,
     ASSETS,
@@ -150,9 +149,7 @@ def benchmark(
                 continue
 
             # Checks
-            if export_format == "pb":
-                assert model.task != "obb", "TensorFlow GraphDef not supported for OBB task"
-            elif export_format == "edgetpu":
+            if export_format == "edgetpu":
                 assert LINUX and not ARM64, "Edge TPU export only supported on non-aarch64 Linux"
                 assert shutil.which("edgetpu_compiler"), "Edge TPU benchmark requires edgetpu_compiler"
             elif export_format == "coreml":
@@ -198,9 +195,6 @@ def benchmark(
                 assert LINUX and not (ARM64 and IS_DOCKER), (
                     "export is only supported on Linux and is not supported on ARM64 Docker."
                 )
-                assert not (model.task == "segment" and any(isinstance(m, Segment26) for m in model.model.modules())), (
-                    "Axelera export does not currently support YOLO26 segmentation models"
-                )
             if export_format == "xilinx":
                 assert LINUX, "AMD Xilinx export only supported on Linux"
                 assert find_spec("quark"), "AMD Xilinx benchmark requires amd-quark"
@@ -236,7 +230,6 @@ def benchmark(
             emoji = "❎"  # indicates export succeeded
 
             # Predict
-            assert model.task != "pose" or export_format != "pb", "GraphDef Pose inference is not supported"
             assert export_format != "edgetpu", "inference not supported"
             assert export_format != "coreml" or platform.system() == "Darwin", "inference requires macOS>=10.13"
             assert export_format != "coreai" or MACOS, "inference requires macOS"
@@ -358,7 +351,7 @@ class ProfileModels:
         self.num_timed_runs = num_timed_runs
         self.num_warmup_runs = num_warmup_runs
         self.min_time = min_time
-        self.imgsz = imgsz
+        self.imgsz = check_imgsz(imgsz)
         self.quantize = quantize
         self.trt = trt  # run TensorRT profiling
         self.device = select_device(device, verbose=False)
@@ -389,7 +382,7 @@ class ProfileModels:
                 model = YOLO(str(file))
                 model.fuse(verbose=False)
                 model_info = model.info(imgsz=self.imgsz)
-                if self.trt and self.device.type != "cpu" and not engine_file.is_file():
+                if self.trt and self.device.type != "cpu":
                     engine_file = model.export(
                         format="engine",
                         quantize=self.quantize,
@@ -647,7 +640,7 @@ class ProfileModels:
         headers = [
             "Model",
             "size<br><sup>(pixels)",
-            "mAP<sup>val<br>50-95",
+            "mAP<sup>val</sup><sub>50-95</sub>",
             f"Speed<br><sup>CPU ({get_cpu_info()}) ONNX<br>(ms)",
             f"Speed<br><sup>{gpu} TensorRT<br>(ms)",
             "params<br><sup>(M)",
