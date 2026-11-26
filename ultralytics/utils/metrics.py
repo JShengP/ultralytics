@@ -12,8 +12,9 @@ from typing import Any
 import numpy as np
 import torch
 
-from ultralytics.utils import LOGGER, DataExportMixin, SimpleClass, TryExcept, checks, plt_settings
+from ultralytics.utils import LOGGER, DataExportMixin, SimpleClass, TryExcept, plt_settings
 from ultralytics.utils.plotting import colors
+from ultralytics.utils.torch_utils import autocast
 
 OKS_SIGMA = (
     np.array(
@@ -187,7 +188,10 @@ def mask_iou(mask1: torch.Tensor, mask2: torch.Tensor, eps: float = 1e-7) -> tor
     Returns:
         (torch.Tensor): A tensor of shape (N, M) representing masks IoU.
     """
-    intersection = torch.matmul(mask1, mask2.T).clamp_(0)
+    dtype = torch.promote_types(torch.promote_types(mask1.dtype, mask2.dtype), torch.float32)
+    mask1, mask2 = mask1.to(dtype), mask2.to(dtype)  # avoid integer wrap and FP16 overflow
+    with autocast(False, device=mask1.device.type):
+        intersection = torch.matmul(mask1, mask2.T).clamp_(0)
     union = (mask1.sum(1)[:, None] + mask2.sum(1)[None]) - intersection  # (area1 + area2) - intersection
     return intersection / (union + eps)
 
@@ -409,7 +413,7 @@ class ConfusionMatrix(DataExportMixin):
         detections: dict[str, torch.Tensor],
         batch: dict[str, Any],
         conf: float = 0.25,
-        iou_thres: float = 0.45,
+        iou_thres: float = 0.5,
     ) -> None:
         """Update confusion matrix for object detection task.
 
@@ -420,8 +424,8 @@ class ConfusionMatrix(DataExportMixin):
             batch (dict[str, Any]): Batch dictionary containing ground truth data with 'bboxes' (Array[M, 4]| Array[M,
                 5]) and 'cls' (Array[M]) keys, where M is the number of ground truth objects.
             conf (float, optional): Confidence threshold for detections.
-            iou_thres (float, optional): IoU threshold for matching detections to ground truth. This is a matching
-                threshold, not the NMS `iou` argument, and the detection validator uses this 0.45 default.
+            iou_thres (float, optional): IoU threshold for matching detections to ground truth, the same criterion as
+                mAP50. This is a matching threshold, not the NMS `iou` argument.
 
         Notes:
             Matching is greedy and one-to-one: each detection claims its best unclaimed ground truth above
@@ -764,12 +768,11 @@ def plot_mc_curve(
         on_plot(save_dir, {"type": f"{ylabel.lower()}_curve", "x": px.tolist(), "y": py.tolist()})
 
 
-_AP_X = np.linspace(0, 1, 101)  # 101-point interp (COCO), constant across compute_ap calls
-_TRAPZ = np.trapezoid if checks.check_version(np.__version__, ">=2.0") else np.trapz  # np.trapz deprecated
+_AP_X = np.linspace(0, 1, 101)  # COCO recall thresholds
 
 
 def compute_ap(recall: list[float], precision: list[float]) -> tuple[float, np.ndarray, np.ndarray]:
-    """Compute the average precision (AP) given the recall and precision curves.
+    """Compute COCO average precision (AP) at 101 recall thresholds given the recall and precision curves.
 
     Args:
         recall (list[float]): The recall curve.
@@ -785,9 +788,9 @@ def compute_ap(recall: list[float], precision: list[float]) -> tuple[float, np.n
     mpre = np.concatenate(([1.0], precision, [0.0], [0.0]))
 
     # Compute the precision envelope
-    mpre = np.flip(np.maximum.accumulate(np.flip(mpre)))
+    np.maximum.accumulate(mpre[::-1], out=mpre[::-1])
 
-    ap = _TRAPZ(np.interp(_AP_X, mrec, mpre), _AP_X)  # 101-point interpolation (COCO)
+    ap = mpre[1 + np.searchsorted(recall, _AP_X)].mean()  # first detection reaching each recall, zero past max recall
 
     return ap, mpre, mrec
 
@@ -833,10 +836,6 @@ def ap_per_class(
         prec_values (np.ndarray): Precision at each x recall value at IoU 0.5 for each class, shape (nc, 1000).
     """
     names = names if names is not None else {}
-    # Sort by confidence
-    i = np.argsort(-conf)
-    tp, conf, pred_cls = tp[i], conf[i], pred_cls[i]
-
     # Find unique classes
     unique_classes, nt = np.unique(target_cls, return_counts=True)
     nc = unique_classes.shape[0]  # number of classes with labels
@@ -846,31 +845,31 @@ def ap_per_class(
 
     # Average precision, precision and recall curves
     ap, p_curve, r_curve = np.zeros((nc, tp.shape[1])), np.zeros((nc, 1000)), np.zeros((nc, 1000))
-    for ci, c in enumerate(unique_classes):
-        i = pred_cls == c
-        n_l = nt[ci]  # number of labels
-        n_p = i.sum()  # number of predictions
-        if n_p == 0 or n_l == 0:
-            prec_values.append(np.zeros_like(x))  # keep one row per class, aligned with `ap` and `names`
+    # Group once, then stably rank each class by confidence as in COCO.
+    order = np.argsort(pred_cls, kind="stable")
+    starts = np.searchsorted(pred_cls, unique_classes, sorter=order)
+    ends = np.searchsorted(pred_cls, unique_classes, side="right", sorter=order)
+    for ci, (start, end) in enumerate(zip(starts, ends)):
+        idx = order[start:end]
+        if not idx.size:
+            prec_values.append(np.zeros_like(x))
             continue
 
-        # Accumulate FPs and TPs
-        fpc = (1 - tp[i]).cumsum(0)
-        tpc = tp[i].cumsum(0)
-
-        # Recall
-        recall = tpc / (n_l + eps)  # recall curve
-        r_curve[ci] = np.interp(-x, -conf[i], recall[:, 0], left=0)  # negative x, xp because xp decreases
-
-        # Precision
-        precision = tpc / (tpc + fpc)  # precision curve
-        p_curve[ci] = np.interp(-x, -conf[i], precision[:, 0], left=1)  # p at pr_score
-
-        # AP from recall-precision curve
-        for j in range(tp.shape[1]):
-            ap[ci, j], mpre, mrec = compute_ap(recall[:, j], precision[:, j])
+        idx = idx[np.argsort(-conf[idx], kind="stable")]
+        for j, correct in enumerate(tp[idx].T):
+            if j == 0:  # confidence curves need every detection
+                ranks = np.arange(1, idx.size + 1)
+                tpc = correct.cumsum()
+            else:  # only true positives can raise recall or the precision envelope
+                ranks = np.flatnonzero(correct) + 1
+                tpc = np.arange(1, ranks.size + 1)
+            recall, precision = tpc / nt[ci], tpc / ranks
+            ap[ci, j], mpre, _ = compute_ap(recall, precision)
             if j == 0:
-                prec_values.append(np.interp(x, mrec, mpre))  # precision at mAP50
+                neg_conf = -conf[idx]
+                r_curve[ci] = np.interp(-x, neg_conf, recall, left=0)
+                p_curve[ci] = np.interp(-x, neg_conf, precision, left=1)
+                prec_values.append(mpre[1 + np.searchsorted(recall, x)])  # same envelope as AP50
 
     prec_values = np.array(prec_values) if prec_values else np.zeros((1, 1000))  # (nc, 1000)
 
@@ -900,7 +899,7 @@ class Metric(SimpleClass):
         all_ap (list): AP scores for all classes and all IoU thresholds. Shape: (nc, 10).
         ap_class_index (list): Index of class for each AP score. Shape: (nc,).
         nc (int): Number of classes.
-        image_metrics (dict[str, dict]): Per-image precision, recall, F1, TP, FP, and FN keyed by image name.
+        image_metrics (dict[str, dict]): Per-image precision, recall, F1, TP, FP, and FN keyed by image path.
 
     Methods:
         ap50: AP at IoU threshold of 0.5 for all classes.
@@ -1069,7 +1068,7 @@ class Metric(SimpleClass):
                 >= 0.5) is used.
             target_cls (np.ndarray): Ground truth class labels for the image.
             pred_cls (np.ndarray): Predicted class labels for the image.
-            im_name (str): The image filename used as the per-image key.
+            im_name (str): Image path relative to the common image directory.
         """
         # Use the default IoU=0.5 column to match the validator's image-level matching policy.
         tp = int(tp[:, 0].sum())
@@ -1107,6 +1106,7 @@ class DetMetrics(SimpleClass, DataExportMixin):
             target classes, and target images.
         nt_per_class (np.ndarray): Number of targets per class.
         nt_per_image (np.ndarray): Number of images containing each class.
+        area_ap (dict[str, float]): Small, medium and large object mAP from faster-coco-eval when `save_json=True`.
 
     Methods:
         update_stats: Update statistics by appending new values to existing stat collections.
@@ -1136,6 +1136,7 @@ class DetMetrics(SimpleClass, DataExportMixin):
         self.stats = {"tp": [], "conf": [], "pred_cls": [], "target_cls": [], "target_img": []}
         self.nt_per_class = None
         self.nt_per_image = None
+        self.area_ap = {}
 
     def update_stats(self, stat: dict[str, Any]) -> None:
         """Update statistics by appending new values to existing stat collections.
@@ -1221,7 +1222,7 @@ class DetMetrics(SimpleClass, DataExportMixin):
         """Return dictionary of computed performance metrics and statistics."""
         keys = [*self.keys, "fitness"]
         values = ((float(x) if hasattr(x, "item") else x) for x in ([*self.mean_results(), self.fitness]))
-        return dict(zip(keys, values))
+        return dict(zip(keys, values), **self.area_ap)
 
     @property
     def curves(self) -> list[str]:
@@ -1262,15 +1263,35 @@ class DetMetrics(SimpleClass, DataExportMixin):
         return [
             {
                 "Class": self.names[self.ap_class_index[i]],
-                "Images": self.nt_per_image[self.ap_class_index[i]],
-                "Instances": self.nt_per_class[self.ap_class_index[i]],
-                **{k: round(v[i], decimals) for k, v in per_class.items()},
-                "mAP50": round(self.class_result(i)[2], decimals),
-                "mAP75": round(self.box.all_ap[i, 5], decimals),
-                "mAP50-95": round(self.class_result(i)[3], decimals),
+                "Images": int(self.nt_per_image[self.ap_class_index[i]]),
+                "Instances": int(self.nt_per_class[self.ap_class_index[i]]),
+                **{k: float(round(v[i], decimals)) for k, v in per_class.items()},
+                "mAP50": float(round(self.class_result(i)[2], decimals)),
+                "mAP75": float(round(self.box.all_ap[i, 5], decimals)),
+                "mAP50-95": float(round(self.class_result(i)[3], decimals)),
             }
             for i in range(len(per_class["Box-P"]))
         ]
+
+    def _task_summary(self, prefix: str, metric: Metric, normalize: bool, decimals: int) -> list[dict[str, Any]]:
+        """Extend the box summary rows with per-class P, R, F1, mAP50, mAP75, and mAP50-95 of a task metric.
+
+        Args:
+            prefix (str): Column name prefix for the task metric, e.g. "Mask" or "Pose".
+            metric (Metric): Task metric whose per-class values are appended to each row.
+            normalize (bool): Passed through to the box summary.
+            decimals (int): Number of decimal places to round the metrics values to.
+
+        Returns:
+            (list[dict[str, Any]]): Box summary rows extended with the prefixed task metric columns.
+        """
+        keys = ("P", "R", "F1", "mAP50", "mAP75", "mAP50-95")
+        summary = DetMetrics.summary(self, normalize, decimals)  # get box summary
+        for i, s in enumerate(summary):
+            ap = metric.all_ap[i]
+            values = (metric.p[i], metric.r[i], metric.f1[i], ap[0], ap[5], ap.mean())
+            s.update({f"{prefix}-{k}": float(round(v, decimals)) for k, v in zip(keys, values)})
+        return summary
 
 
 class SegmentMetrics(DetMetrics):
@@ -1398,7 +1419,7 @@ class SegmentMetrics(DetMetrics):
     def summary(self, normalize: bool = True, decimals: int = 5) -> list[dict[str, Any]]:
         """Generate a summarized representation of per-class segmentation metrics as a list of dictionaries.
 
-        Extends the box summary rows with mask precision, recall, and F1-score for each class.
+        Extends the box summary rows with mask precision, recall, F1-score, mAP50, mAP75, and mAP50-95 for each class.
 
         Args:
             normalize (bool): For Segment metrics, everything is normalized by default [0-1].
@@ -1415,15 +1436,7 @@ class SegmentMetrics(DetMetrics):
             >>> seg_summary = results.summary(decimals=4)
             >>> print(seg_summary)
         """
-        per_class = {
-            "Mask-P": self.seg.p,
-            "Mask-R": self.seg.r,
-            "Mask-F1": self.seg.f1,
-        }
-        summary = DetMetrics.summary(self, normalize, decimals)  # get box summary
-        for i, s in enumerate(summary):
-            s.update({**{k: round(v[i], decimals) for k, v in per_class.items()}})
-        return summary
+        return self._task_summary("Mask", self.seg, normalize, decimals)
 
 
 class PoseMetrics(DetMetrics):
@@ -1551,7 +1564,7 @@ class PoseMetrics(DetMetrics):
     def summary(self, normalize: bool = True, decimals: int = 5) -> list[dict[str, Any]]:
         """Generate a summarized representation of per-class pose metrics as a list of dictionaries.
 
-        Extends the box summary rows with pose precision, recall, and F1-score for each class.
+        Extends the box summary rows with pose precision, recall, F1-score, mAP50, mAP75, and mAP50-95 for each class.
 
         Args:
             normalize (bool): For Pose metrics, everything is normalized by default [0-1].
@@ -1568,15 +1581,7 @@ class PoseMetrics(DetMetrics):
             >>> pose_summary = results.summary(decimals=4)
             >>> print(pose_summary)
         """
-        per_class = {
-            "Pose-P": self.pose.p,
-            "Pose-R": self.pose.r,
-            "Pose-F1": self.pose.f1,
-        }
-        summary = DetMetrics.summary(self, normalize, decimals)  # get box summary
-        for i, s in enumerate(summary):
-            s.update({**{k: round(v[i], decimals) for k, v in per_class.items()}})
-        return summary
+        return self._task_summary("Pose", self.pose, normalize, decimals)
 
 
 class ClassifyMetrics(SimpleClass, DataExportMixin):
@@ -1738,7 +1743,7 @@ class SemanticMetrics(SimpleClass, DataExportMixin):
 
         present = torch.zeros((targets.shape[0], self.cm_nc), dtype=torch.bool, device=targets.device)
         batch_idx = torch.arange(targets.shape[0], device=targets.device).view(-1, 1, 1).expand_as(targets)
-        present[batch_idx[valid], targets[valid].long()] = True
+        present.view(-1).index_fill_(0, batch_idx[valid] * self.cm_nc + targets[valid].long(), True)
         if self.nc == 1:
             self.nt_per_image[0] += int(present[:, 1].sum())
         else:
@@ -1879,14 +1884,15 @@ class SemanticMetrics(SimpleClass, DataExportMixin):
     def summary(self, normalize: bool = True, decimals: int = 5) -> list[dict]:
         """Generate a per-class summary of semantic segmentation metrics.
 
-        Each row includes the class image and pixel counts, per-class IoU, and the global mIoU and pixel accuracy.
+        Each row includes the class image and pixel counts, per-class IoU and pixel accuracy, and the global mIoU and
+        pixel accuracy.
 
         Args:
             normalize (bool): For semantic metrics, values are already in [0, 1].
             decimals (int): Number of decimal places to round the metric values to.
 
         Returns:
-            (list[dict]): A list of dictionaries, one per class, with per-class IoU and shared scalars.
+            (list[dict]): A list of dictionaries, one per class, with per-class IoU, pixel accuracy, and shared scalars.
         """
         miou = round(self.miou, decimals)
         pixel_acc = round(self.pixel_accuracy, decimals)
@@ -1900,6 +1906,7 @@ class SemanticMetrics(SimpleClass, DataExportMixin):
                 "IoU": round(float(per_class[c]), decimals),
                 "mIoU": miou,
                 "pixel_acc": pixel_acc,
+                "class_pixel_acc": round(float(self.per_class_pixel_accuracy[c]), decimals),
             }
             for c in self.ap_class_index
         ]
