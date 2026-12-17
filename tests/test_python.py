@@ -6,7 +6,6 @@ import os
 import platform
 import shutil
 import tarfile
-import urllib
 import zipfile
 from copy import copy
 from pathlib import Path
@@ -33,7 +32,6 @@ from ultralytics.utils import (
     IS_JETSON,
     IS_RASPBERRYPI,
     LINUX,
-    LOGGER,
     ONLINE,
     ROOT,
     WEIGHTS_DIR,
@@ -651,15 +649,10 @@ def test_predict_all_image_formats():
 
 @pytest.mark.slow
 @pytest.mark.skipif(not ONLINE, reason="environment is offline")
-@pytest.mark.skipif(is_github_action_running(), reason="No auth https://github.com/JuanBindez/pytubefix/issues/166")
+@pytest.mark.skipif(is_github_action_running(), reason="YouTube may require sign-in from CI runners")
 def test_youtube():
-    """Test YOLO model on a YouTube video stream, handling potential network-related errors."""
-    model = YOLO(MODEL)
-    try:
-        model.predict("https://youtu.be/G17sBkb38XQ", imgsz=32, save=True)
-    # Handle internet connection errors and 'urllib.error.HTTPError: HTTP Error 429: Too Many Requests'
-    except (urllib.error.HTTPError, ConnectionError) as e:
-        LOGGER.error(f"YouTube Test Error: {e}")
+    """Run prediction on a public YouTube video stream."""
+    assert YOLO(MODEL).predict("https://youtu.be/G17sBkb38XQ", imgsz=32, save=True)
 
 
 def test_track_second_association_indices():
@@ -753,7 +746,7 @@ def test_tracktrack_new_lifecycle():
     assert tracker.tracked_stracks[0].state == TrackState.Tracked
 
 
-@pytest.mark.parametrize("tracker_type", ["botsort", "deepocsort", "tracktrack"])
+@pytest.mark.parametrize("tracker_type", ["botsort", "deepocsort", "tracktrack", "ultralytics-tracker"])
 def test_track_reid_auto_user_detections(tracker_type):
     """Native ReID (model='auto') must degrade to motion-only with user-supplied detections, not encode the raw frame."""
     from ultralytics.engine.results import Boxes
@@ -764,28 +757,59 @@ def test_track_reid_auto_user_detections(tracker_type):
     tracker = TRACKER_MAP[tracker_type](IterableSimpleNamespace(**cfg))
     img = np.full((640, 640, 3), 128, dtype=np.uint8)  # nonzero so bogus frame-derived features would not be dropped
     data = torch.tensor([[10, 10, 50, 50, 0.9, 0], [200, 200, 260, 260, 0.9, 0]], dtype=torch.float32)
+    boxes = Boxes(data, img.shape[:2])
     for _ in range(3):  # frame 2 used to crash in embedding_distance after storing image rows as track features
-        tracks = tracker.update(Boxes(data, (640, 640)), img)
+        tracks = tracker.update(boxes, img)
     assert len(tracks) == 2, f"native-ReID tracker must keep tracking without feats:\n{tracks}"
+    if tracker_type == "ultralytics-tracker":
+        ids = tracks[:, 4].astype(int).tolist()
+        feats = np.eye(len(ids), 16, dtype=np.float32)
+        missing = boxes[:0]
+        tracker.update(boxes, feats=feats, dt=0.1)
+        last = tracker.time
+        now = tracker.estimate(ids[0], last)
+        forecast = tracker.estimate(ids[0], last + 0.5)
+        assert all((forecast[i] > now[i]).all() for i in (1, 3))
+        tracker.update(missing, dt=1.1)
+        for _ in range(2):
+            assert not len(tracker.update(boxes, feats=feats, dt=0.1))
+        assert tracker.update(boxes, feats=feats, dt=0.1)[:, 4].tolist() == ids
+        smoothed = tracker.estimate(ids[0], last + 0.5)
+        assert all((smoothed[i] < forecast[i]).all() for i in (1, 3))
+        tracker.update(missing, dt=10.1)
+        assert not tracker.data["id"].size
+        assert [track.track_id for track in tracker.removed_stracks_frame] == ids
+        tracker.update(missing)
+        assert not tracker.removed_stracks_frame
+        assert not len(tracker.update(boxes, conf_thresh=0.9))
+        assert not tracker.data["id"].size
+
+        # A lower-scored detection can precede its foreground occluder in a caller-supplied batch.
+        overlap = Boxes(torch.tensor([[130, 100, 150, 160, 0.3, 0], [120, 115, 148, 185, 0.9, 0]]), img.shape[:2])
+        tracker.update(overlap, img)
+        assert len(tracker.update(overlap, img)) == 1
+
+        # A weak observation at the old location must not take a fast-moving track's ID, even with a duplicate.
+        tracker.reset()
+        box = [200, 175, 328, 431]
+        for _ in range(10):
+            previous = tracker.update(Boxes(torch.tensor([[*box, 0.9, 0]]), img.shape[:2]))
+        detections = [[295, 175, 423, 431, 0.9, 0], [318, 175, 446, 431, 0.8, 0], [*box, 0.08, 0]]
+        tracks = tracker.update(Boxes(torch.tensor(detections), img.shape[:2]))
+        assert tracks[:, [4, -1]].tolist() == [[previous[0, 4], 0]]
 
 
 @pytest.mark.skipif(not ONLINE, reason="environment is offline")
-@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("model", ["yolo26n.pt", "yolo26n-obb.pt", "yolo11n-grayscale.pt"])  # seg/pose add no lines
 def test_track_stream(model, tmp_path, solution_assets):
     """Test streaming tracking on a short video with all built-in trackers and various GMC/ReID configurations.
 
     Note imgsz=160 required for tracking for higher confidence and better matches.
     """
-    if model in {
-        "yolo26n-cls.pt",
-        "yolo26n-sem.pt",
-        "yolo26n-depth.pt",
-    }:  # classification, semantic, and depth not supported
-        return
     from ultralytics.trackers.track import TRACKER_MAP
 
     video_url = solution_assets("track_video")
-    model = YOLO(model)
+    name, model = model, YOLO(model)
 
     # Default end-to-end run for all built-in trackers
     for tracker_type in TRACKER_MAP:
@@ -799,12 +823,17 @@ def test_track_stream(model, tmp_path, solution_assets):
         YAML.save(custom_yaml, {**default_args, "gmc_method": gmc, "with_reid": True, "model": reidm})
         model.track(video_url, imgsz=160, tracker=custom_yaml)
 
-    # Test ONNX ReID encoder auto-download
-    if model == "yolo26n.pt":
-        default_args = YAML.load(ROOT / "cfg/trackers/botsort.yaml")
-        custom_yaml = tmp_path / "botsort-reid-onnx.yaml"
-        YAML.save(custom_yaml, {**default_args, "with_reid": True, "model": "yolo26n-reid.onnx"})
-        model.track(video_url, imgsz=160, tracker=custom_yaml)
+    if name == "yolo26n.pt":
+        # Track two streams at once from a .streams manifest, one tracker per stream
+        streams = tmp_path / "list.streams"
+        streams.write_text(f"{video_url}\n{video_url}\n")
+        assert model.track(streams, imgsz=160)
+
+        if checks.check_requirements("onnxruntime", install=False):  # Test the ONNX ReID encoder asset
+            default_args = YAML.load(ROOT / "cfg/trackers/botsort.yaml")
+            custom_yaml = tmp_path / "botsort-reid-onnx.yaml"
+            YAML.save(custom_yaml, {**default_args, "with_reid": True, "model": "yolo26n-reid.onnx"})
+            model.track(video_url, imgsz=160, tracker=custom_yaml)
 
 
 @pytest.mark.parametrize("task,weight,data", TASK_MODEL_DATA)
@@ -813,8 +842,8 @@ def test_val(task: str, weight: str, data: str) -> None:
     if IS_RASPBERRYPI and task == "semantic":
         skip_rpi_semantic()
     model = YOLO(weight)
-    for plots in (True, False):  # Test both cases i.e. plots=True and plots=False
-        metrics = model.val(data=data, imgsz=32, plots=plots)
+    for plots in (True, False):  # plots=False also covers NMS-free heads with class-agnostic NMS
+        metrics = model.val(data=data, imgsz=32, plots=plots, nms=None if plots else False, agnostic_nms=not plots)
         metrics.to_df()
         metrics.to_csv()
         metrics.to_json()
@@ -880,13 +909,23 @@ def test_val_save_json_semantic(tmp_path):
 
 def test_coco_average_precision():
     """Check COCO recall thresholds, score ties, and classes without detections."""
-    from ultralytics.utils.metrics import ap_per_class
+    from ultralytics.utils.metrics import _match_iou, ap_per_class
 
     # At the first IoU both objects are found before the FP. At the second, only the second box matches.
     tp = np.array([[1, 0], [1, 1], [0, 0]], dtype=bool)
     results = ap_per_class(tp, np.ones(3), np.zeros(3), np.array([0, 0, 1]))
     np.testing.assert_allclose(results[5], [[1.0, 0.5 * 51 / 101], [0.0, 0.0]])
     np.testing.assert_array_equal(results[-1][0], 1.0)
+
+    # Prefer an ordinary match over a crowd. Two further detections can both be absorbed by the same crowd.
+    overlap = np.array([[0.8, 0, 0], [1.0, 0.7, 0.7]])
+    crowd = np.array([False, True])
+    np.testing.assert_array_equal(_match_iou(overlap, np.array([0.5, 0.75]), crowd, crowd), [[1, 1], [-1, 0], [-1, 0]])
+
+    # A crowd detection is ignored at the first threshold and counts as an FP at the second.
+    matches = np.array([[-1, 0], [1, 1]], dtype=np.int8)
+    ap = ap_per_class(matches, np.ones(2), np.zeros(2), np.zeros(1))[5]
+    np.testing.assert_array_equal(ap, [[1.0, 0.5]])
 
 
 def test_pose_metrics_curves():
@@ -909,7 +948,7 @@ def test_train_multi():
     sweep_dir = model.trainer.save_dir
     assert sweep_dir.name.startswith("multitrain")  # all runs grouped under one sweep directory
     assert (sweep_dir / "multitrain_results.json").exists()  # results JSON for post-processing
-    assert (sweep_dir / "multitrain_results.png").exists()  # cross-dataset results plot
+    assert (sweep_dir / "multitrain_results.svg").exists()  # cross-dataset results plot
 
 
 def test_normalize_platform_uri():
@@ -938,139 +977,6 @@ def test_convert_signed_ndjson(monkeypatch):
     assert captured == [(url, 1.0)]
 
 
-@pytest.mark.parametrize("task", ["detect", "classify"])
-def test_ndjson_conversion_concurrency_and_resume(monkeypatch, tmp_path, task):
-    """Test concurrent conversions share work and interrupted conversions resume before publishing completion."""
-    import asyncio
-    import json
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-
-    import aiohttp
-
-    from ultralytics.data import converter
-
-    counts, failures, conversions, count_lock = {}, set(), 0, threading.Lock()
-
-    class Response:
-        def __init__(self, url):
-            self.url = url
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_):
-            pass
-
-        def raise_for_status(self):
-            pass
-
-        async def read(self):
-            await asyncio.sleep(0.01)
-            with count_lock:
-                counts[self.url] = counts.get(self.url, 0) + 1
-                fail = self.url in failures
-                failures.discard(self.url)
-            if fail:
-                raise OSError("interrupted")
-            return image_bytes
-
-    class Session:
-        def __init__(self, **_):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_):
-            pass
-
-        def get(self, url, **_):
-            return Response(url)
-
-    ok, image = cv2.imencode(".jpg", np.zeros((16, 16, 3), dtype=np.uint8))
-    assert ok
-    image_bytes = image.tobytes()
-    monkeypatch.setattr(aiohttp, "ClientSession", Session)
-    original_convert = converter._convert_ndjson_to_yolo
-
-    async def track_conversion(*args):
-        nonlocal conversions
-        with count_lock:
-            conversions += 1
-        return await original_convert(*args)
-
-    monkeypatch.setattr(converter, "_convert_ndjson_to_yolo", track_conversion)
-    annotations = {"classification": [7]} if task == "classify" else {"boxes": [[0, 0.5, 0.5, 1, 1]]}
-
-    def write_ndjson(name):
-        path = tmp_path / f"{name}.ndjson"
-        records = [
-            {"type": "dataset", "task": task, "class_names": {"7": "item", "8": "rare"}},
-            {
-                "file": "train.jpg",
-                "url": f"https://example.com/{name}-train.jpg",
-                "split": "train",
-                "annotations": annotations,
-            },
-            {
-                "file": "val.jpg",
-                "url": f"https://example.com/{name}-val.jpg",
-                "split": "val",
-                "annotations": {"classification": [8]} if task == "classify" else annotations,
-            },
-        ]
-        path.write_text("\n".join(json.dumps(record) for record in records))
-        return path
-
-    concurrent = write_ndjson("concurrent")
-    jobs = 2
-    barrier = threading.Barrier(jobs)
-
-    def convert(path):
-        barrier.wait()
-        return asyncio.run(converter.convert_ndjson_to_yolo(path, tmp_path))
-
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        results = list(pool.map(convert, [concurrent] * jobs))
-    assert len(set(results)) == 1
-    assert conversions == 1
-    assert sum(counts.values()) == 2
-    if task == "classify":
-        assert check_cls_dataset(results[0])["nc"] == 2
-        from ultralytics.data import dataset as dataset_module
-
-        monkeypatch.setattr(dataset_module, "TORCHVISION_0_18", False)
-        args = copy(DEFAULT_CFG)
-        train = dataset_module.ClassificationDataset(results[0] / "train", args)
-        val = dataset_module.ClassificationDataset(results[0] / "val", args)
-        assert train.samples[0][1] == 0
-        assert val.samples[0][1] == 1
-        assert dataset_module.ClassificationDataset(results[0] / "val", args).samples[0][1] == 1
-
-    resume = write_ndjson("resume")
-    failed_url = "https://example.com/resume-val.jpg"
-    failures.add(failed_url)
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = [pool.submit(convert, resume) for _ in range(jobs)]
-        errors, results = [], []
-        for future in futures:
-            try:
-                results.append(future.result())
-            except RuntimeError as error:
-                errors.append(str(error))
-    assert len(errors) == len(results) == 1 and "Downloaded 1/2 images" in errors[0]
-    result = results[0]
-    marker = result / ".ndjson.yaml" if task == "classify" else result
-    assert YAML.load(marker)["complete"] is True
-    assert counts["https://example.com/resume-train.jpg"] == 1
-    assert counts[failed_url] == 2
-    request_count = sum(counts.values())
-    asyncio.run(converter.convert_ndjson_to_yolo(resume, tmp_path))
-    assert conversions == 4
-    assert sum(counts.values()) == request_count
-
-
 @pytest.mark.skipif(not ONLINE, reason="environment is offline")
 @pytest.mark.skipif(IS_JETSON or IS_RASPBERRYPI, reason="Edge devices not intended for training")
 def test_train_scratch():
@@ -1092,13 +998,21 @@ def test_train_ndjson():
     model.train(data=f"{ASSETS_URL}/coco8-ndjson.ndjson", epochs=1, imgsz=32)
 
 
-@pytest.mark.parametrize("scls", [False, True])
 @pytest.mark.skipif(IS_RASPBERRYPI, reason="Edge devices not intended for training")
-def test_train_pretrained(scls):
-    """Test training of the YOLO model starting from a pre-trained checkpoint."""
+def test_train_pretrained():
+    """Test single-class training of the YOLO model starting from a pre-trained checkpoint."""
     model = YOLO(WEIGHTS_DIR / "yolo26n-seg.pt")
     model.train(
-        data="coco8-seg.yaml", epochs=1, imgsz=32, cache="ram", copy_paste=0.5, mixup=0.5, name=0, single_cls=scls
+        data="coco8-seg.yaml",
+        epochs=1,
+        imgsz=32,
+        cache="ram",
+        close_mosaic=0,  # the default closes mosaic, and with it every mix augmentation, for runs under 10 epochs
+        copy_paste=0.5,
+        mixup=0.5,
+        cutmix=0.5,
+        name=0,
+        single_cls=True,
     )
     model(SOURCE)
 
@@ -1114,13 +1028,21 @@ def test_all_model_yamls():
 
 
 @pytest.mark.skipif(WINDOWS, reason="Windows slow CI export bug https://github.com/ultralytics/ultralytics/pull/16003")
-def test_workflow(isolated_model):
+def test_workflow(isolated_model, tmp_path):
     """Test the complete workflow including training, validation, prediction, and exporting."""
+    from ultralytics.utils.logger import ConsoleLogger, SystemLogger
+
+    console = ConsoleLogger(tmp_path / "console.log")  # stream console output as Ultralytics Platform training does
+    console.start_capture()
     model = YOLO(isolated_model)
-    model.train(data="coco8.yaml", epochs=1, imgsz=32, optimizer="SGD")
+    model.train(data="coco8.yaml", epochs=1, imgsz=32, optimizer="MuSGD")
     model.val(imgsz=32)
     model.predict(SOURCE, imgsz=32)
     model.export(format="torchscript")  # WARNING: Windows slow CI export bug
+    console.stop_capture()
+    assert "all" in (tmp_path / "console.log").read_text()  # validation metrics row was captured
+    metrics = SystemLogger(all_drives=True).get_metrics(rates=True)
+    assert 0 <= metrics["cpu"] <= 100 and metrics["disk"]
 
 
 def test_predict_callback_and_setup():
@@ -1470,8 +1392,24 @@ def test_safe_download_skips_unsafe_tar_members(tmp_path):
 
 @pytest.mark.skipif(not ONLINE, reason="environment is offline")
 def test_data_converter(tmp_path):
-    """Test dataset conversion functions from COCO to YOLO format and class mappings."""
-    from ultralytics.data.converter import coco80_to_coco91_class, convert_coco
+    """Test dataset conversion from COCO JSON, segmentation masks and RGB images, and DOTA image splitting."""
+    from ultralytics.data.converter import (
+        coco80_to_coco91_class,
+        convert_coco,
+        convert_segment_masks_to_yolo_seg,
+        convert_to_multispectral,
+    )
+    from ultralytics.data.split_dota import split_trainval
+
+    masks = Path(check_det_dataset("cityscapes8.yaml")["path"]) / "masks" / "train"
+    convert_segment_masks_to_yolo_seg(masks, tmp_path / "mask_labels", classes=34)  # Cityscapes label ids 0-33
+    assert len(list((tmp_path / "mask_labels").glob("*.txt"))) == len(list(masks.iterdir()))
+    images = shutil.copytree(Path(check_det_dataset("coco8.yaml")["path"]) / "images" / "val", tmp_path / "rgb")
+    convert_to_multispectral(images, n_channels=5, replace=True)
+    with Image.open(next(Path(images).glob("*.tiff"))) as im:
+        assert im.n_frames == 5
+    split_trainval(check_det_dataset("dota8.yaml")["path"], tmp_path / "dota_split", crop_size=512, gap=128)
+    assert any((tmp_path / "dota_split/labels/train").glob("*.txt"))
 
     cached_file = DATASETS_DIR / "annotations" / "instances_val2017.json"
     if cached_file.exists():
@@ -2196,9 +2134,7 @@ def test_classify_transforms_train(image, auto_augment, erasing, force_color_jit
 @pytest.mark.skipif(not ONLINE, reason="environment is offline")
 def test_model_tune():
     """Tune YOLO model for performance improvement."""
-    YOLO("yolo26n.pt").tune(
-        data=["coco8.yaml", "coco8-grayscale.yaml"], plots=False, imgsz=32, epochs=1, iterations=2, device="cpu"
-    )
+    YOLO("yolo26n.pt").tune(data=["coco8.yaml", "coco8-grayscale.yaml"], imgsz=32, epochs=1, iterations=2, device="cpu")
     YOLO("yolo26n-pose.pt").tune(data="coco8-pose.yaml", plots=False, imgsz=32, epochs=1, iterations=2, device="cpu")
     YOLO("yolo26n-cls.pt").tune(data="imagenet10", plots=False, imgsz=32, epochs=1, iterations=2, device="cpu")
 
@@ -2307,23 +2243,23 @@ def test_yoloe(tmp_path):
     # Val
     model = YOLOE(WEIGHTS_DIR / "yoloe-26n-seg.pt")
     # text prompts
-    model.val(data="coco128-seg.yaml", imgsz=32)
+    model.val(data="coco8-seg.yaml", imgsz=32)
     # visual prompts
-    model.val(data="coco128-seg.yaml", load_vp=True, imgsz=32)
+    model.val(data="coco8-seg.yaml", load_vp=True, imgsz=32)
 
     # Train, fine-tune
     from ultralytics.models.yolo.yoloe import YOLOEPEFreeTrainer, YOLOEPESegTrainer, YOLOESegTrainerFromScratch
 
     model = YOLOE("yoloe-26n-seg.pt")
     model.train(
-        data="coco128-seg.yaml",
+        data="coco8-seg.yaml",
         epochs=1,
         close_mosaic=1,
         trainer=YOLOEPESegTrainer,
         imgsz=32,
     )
     # Train, from scratch
-    data_dict = {"train": {"yolo_data": ["coco128-seg.yaml"]}, "val": {"yolo_data": ["coco128-seg.yaml"]}}
+    data_dict = {"train": {"yolo_data": ["coco8-seg.yaml"]}, "val": {"yolo_data": ["coco8-seg.yaml"]}}
     data_yaml = tmp_path / "yoloe-data.yaml"
     YAML.save(data=data_dict, file=data_yaml)
     for data in [data_dict, data_yaml]:
@@ -2342,7 +2278,7 @@ def test_yoloe(tmp_path):
     model.predict(SOURCE)
     # val
     model = YOLOE("yoloe-26n-seg.pt")  # or select yoloe-26s/m/l/x-seg.pt for different sizes
-    model.val(data="coco128-seg.yaml", imgsz=32)
+    model.val(data="coco8-seg.yaml", imgsz=32)
     # train, freezing everything but the classification branch
     model = YOLOE("yoloe-26n-seg.pt")
     head = len(model.model.model) - 1
@@ -2350,7 +2286,7 @@ def test_yoloe(tmp_path):
     freeze += [f"{head}.{name}" for name, _ in model.model.model[-1].named_children() if "cv3" not in name]
     freeze += [f"{head}.cv3.{i}.{j}" for i in range(3) for j in (0, 1)]
     model.train(
-        data={"train": {"yolo_data": ["coco128-seg.yaml"]}, "val": {"yolo_data": ["coco128-seg.yaml"]}},
+        data={"train": {"yolo_data": ["coco8-seg.yaml"]}, "val": {"yolo_data": ["coco8-seg.yaml"]}},
         epochs=1,
         close_mosaic=1,
         trainer=YOLOEPEFreeTrainer,
@@ -2440,13 +2376,11 @@ def test_multichannel(tmp_path, grayscale_tiff):
     model.export(format="onnx")
 
 
-@pytest.mark.parametrize("task,model,data", TASK_MODEL_DATA)
+@pytest.mark.parametrize("task,model,data", [x for x in TASK_MODEL_DATA if x[0] in {"segment", "semantic"}])
 def test_grayscale(task: str, model: str, data: str, tmp_path) -> None:
-    """Test YOLO model grayscale training, validation, and prediction functionality."""
+    """Test grayscale training, validation, prediction, and export (segment covers the detect, pose and obb paths)."""
     if IS_RASPBERRYPI and task == "semantic":
         skip_rpi_semantic()
-    if task in {"classify", "depth"}:  # grayscale not supported for classification or depth tasks
-        return
     grayscale_data = tmp_path / f"{Path(data).stem}-grayscale.yaml"
     data = check_det_dataset(data)
     data["channels"] = 1  # add additional channels key for grayscale

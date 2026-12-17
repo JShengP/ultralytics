@@ -18,6 +18,7 @@ from torch.utils.data import ConcatDataset
 
 from ultralytics.nn.autobackend import check_class_names
 from ultralytics.utils import LOCAL_RANK, LOGGER, NUM_THREADS, TQDM, IterableSimpleNamespace, colorstr
+from ultralytics.utils.files import missing_path_hint
 from ultralytics.utils.instance import Instances
 from ultralytics.utils.ops import resample_segments, segments2boxes
 from ultralytics.utils.patches import imread
@@ -160,9 +161,14 @@ class YOLODataset(BaseDataset):
         if msgs:
             LOGGER.info("\n".join(msgs))
         if nf == 0 and x["labels"]:  # with no valid images, get_labels() raises 'No valid images found' and why
+            d = path.parent / path.stem  # labels directory
+            m = (
+                f"{self.prefix}No labels found in '{d}' for {total} images like '{Path(self.im_files[0]).name}'."
+                f"{missing_path_hint(d)} {HELP_URL}"
+            )
             if self.augment:  # training requires labels; unlabeled val splits (e.g. COCO test-dev) only warn
-                raise ValueError(f"{self.prefix}No labels found in {path}. {HELP_URL}")
-            LOGGER.warning(f"{self.prefix}No labels found in {path}. {HELP_URL}")
+                raise ValueError(m)
+            LOGGER.warning(m)
         x["hash"] = self.get_cache_hash()
         x["results"] = nf, nm, ne, nc, total
         x["msgs"] = msgs  # warnings
@@ -354,7 +360,7 @@ class YOLODataset(BaseDataset):
                 return_obb=self.use_obb,
                 batch_idx=True,
                 mask_ratio=hyp.mask_ratio,
-                mask_overlap=hyp.overlap_mask,
+                mask_overlap=hyp.overlap_mask and self.augment,  # validation scores each object's full mask
                 bgr=hyp.bgr if self.augment else 0.0,  # only affect training.
             )
         )
@@ -555,6 +561,9 @@ class DepthDataset(YOLODataset):
 
     def verify_labels(self, labels: list[dict], cache_path: Path) -> None:
         """Skip box and segment checks; depth datasets carry no box or segment annotations."""
+
+    def update_labels(self, include_class: list[int] | None) -> None:
+        """Depth targets have no class IDs to filter or remap."""
 
     def _load_depth(self, index: int, full: bool = False) -> np.ndarray:
         """Return the native-resolution depth map for an image."""
@@ -763,8 +772,8 @@ class GroundingDataset(YOLODataset):
                     continue
                 box = np.array(ann["bbox"], dtype=np.float32)
                 box[:2] += box[2:] / 2
-                box[[0, 2]] /= float(w)
-                box[[1, 3]] /= float(h)
+                box[0:4:2] /= float(w)
+                box[1:4:2] /= float(h)
                 if box[2] <= 0 or box[3] <= 0:
                     continue
 
@@ -1229,8 +1238,8 @@ class ClassificationDataset:
         base (torchvision.datasets.ImageFolder): The underlying ImageFolder dataset.
         cache_ram (bool): Indicates if caching in RAM is enabled.
         cache_disk (bool): Indicates if caching on disk is enabled.
-        samples (list): A list of lists, each containing the path to an image, its class index, path to its .npy cache
-            file, and a None placeholder.
+        samples (list): A list of samples, each holding the path to an image and its class index, plus its tile window
+            and source index when tiling.
         img_cache (BaseDataset._ImageCache): Contiguous RAM cache of decoded images, set when caching in RAM.
         torch_transforms (callable): PyTorch transforms to be applied to the images.
         root (str): Root directory of the dataset.
@@ -1290,14 +1299,17 @@ class ClassificationDataset:
         self.samples = self.verify_images()  # filter out bad images
         classes = list(check_class_names(self.base.classes).values())  # resolve ImageNet folder codes like model names
         names = check_class_names(names) if names else names
-        if args.single_cls:
-            index = dict.fromkeys(classes, 0)
-        elif is_ndjson:  # folders are the class ids
+        if is_ndjson:  # folders are the class ids
             index = {c: int(c) for c in classes}
         elif names and not set(classes).isdisjoint(names.values()):  # align to the model's class order by name
             index = {n: i for i, n in names.items()}
         else:  # unrecognized folder names keep ImageFolder's ordering
             index = {c: i for i, c in enumerate(classes)}
+        if args.classes is not None:  # keep the requested class ids before single_cls merges them, as YOLODataset does
+            keep = set(np.atleast_1d(args.classes).tolist())
+            self.samples = [(f, t) for f, t in self.samples if index.get(classes[t]) in keep]
+        if args.single_cls:
+            index = dict.fromkeys(classes, 0)
         extra = {c for c in classes if index.get(c, len(names)) >= len(names)} if names else set()  # not in the model
         n = len(self.samples)
         self.samples = [(f, index[classes[t]]) for f, t in self.samples if classes[t] not in extra]
@@ -1305,8 +1317,6 @@ class ClassificationDataset:
             LOGGER.warning(
                 f"{self.prefix}Skipping {n - len(self.samples)} samples from classes the model lacks: {sorted(extra)}"
             )
-        # Same persistent image.npy naming as BaseDataset.npy_files, never rename or relocate existing caches
-        self.samples = [[*list(x), Path(x[0]).with_suffix(".npy"), None] for x in self.samples]  # file, index, npy, im
         if self.cache_disk and not all(os.access(d, os.W_OK) for d in {os.path.dirname(s[0]) for s in self.samples}):
             self.cache_disk = False
             LOGGER.warning(f"{self.prefix}Skipping caching images to disk, directory not writable")
@@ -1350,13 +1360,14 @@ class ClassificationDataset:
 
     def get_image_and_label(self, i: int, full: bool = False) -> dict:
         """Read a source once and transform its image or tile, preserving source identity for validation."""
-        f, j, fn, _, *tile = self.samples[i]
+        f, j, *tile = self.samples[i]
         source = tile[1] if tile else i
         if self.cache_ram:
             im = self.img_cache[source]
         elif self.tile and self._source_image[0] == f:
             im = self._source_image[1]
         elif self.cache_disk:
+            fn = Path(f).with_suffix(".npy")  # BaseDataset.npy_files naming, never rename existing caches
             if not fn.exists() or fn.stat().st_mtime < Path(f).stat().st_mtime:
                 _replace_image(fn, lambda tmp: np.save(tmp, self.imread(f), allow_pickle=False))
             im = np.load(fn)

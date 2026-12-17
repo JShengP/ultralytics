@@ -1,5 +1,5 @@
 ---
-title: Ultralytics YOLO27 Real-Time Object Detection
+title: "YOLO27 Preview, Preliminary Benchmarks and Availability"
 comments: true
 description: Preview Ultralytics YOLO27 - four sizes, seven tasks, and NMS-free detection. Models are undergoing final R&D and are not yet available. No launch date is set.
 keywords: YOLO27, Ultralytics YOLO, object detection, NMS-free, end-to-end detection, small object detection, computer vision, AI, real-time inference
@@ -9,7 +9,9 @@ keywords: YOLO27, Ultralytics YOLO, object detection, NMS-free, end-to-end detec
 
 !!! info "YOLO27 is coming soon"
 
-    YOLO27 models are undergoing final R&D, with a launch anticipated later this year. **The models are not yet available, and no launch date has been set.** This page previews the upcoming models; features and benchmarks may change before release. Code examples below are intended for use once the models and package support are released and will not work with the current public package. Model weights, configurations, and implementation code are not being released at this time. Join the [YOLO27 waitlist](https://www.ultralytics.com/yolo/yolo27) to be the first to hear when it launches.
+    **YOLO27 weights, code, and package support are unavailable.** Launch is anticipated in early 2027, with no confirmed date. Features and benchmarks may change. The examples on this page are for use after release. [Join the waitlist](https://www.ultralytics.com/yolo/yolo27) or [run YOLO26 today](yolo26.md).
+
+Compare [planned model sizes](#which-yolo27-should-i-use), [task support](#supported-tasks-and-modes), and [preliminary benchmarks](#performance-metrics).
 
 ## Overview
 
@@ -101,7 +103,7 @@ on your own hardware rather than ours, see [Benchmark mode](../modes/benchmark.m
 
 ## Supported Tasks and Modes
 
-The following table previews planned task and mode support across the four YOLO27 model scales. Checkmarks indicate intended support at release, not current public availability; all listed model files are unreleased.
+The following table previews planned task and mode support across the four YOLO27 model scales. All listed files are unreleased. For a model you can [validate](../modes/val.md) and [export](../modes/export.md) today, use [YOLO26](yolo26.md).
 
 | Model        | Filenames                                                                   | Task                                          | Training | Validation | Inference | Export |
 | ------------ | --------------------------------------------------------------------------- | --------------------------------------------- | -------- | ---------- | --------- | ------ |
@@ -159,8 +161,8 @@ validation uses rectangular batches (`rect=True`).
         | ----------- | --------------------------- | --------------------------------- | ---------------------------------- | ------------------------------------ | --------------------------------------------------- | ------------------------ | ----------------------- |
         | YOLO27n-seg | 640                         | 42.3                              | 36.4                               | 22.0 ± 2.2                           | 0.51 ± 0.00                                         | 3.0                      | 11.2                    |
         | YOLO27s-seg | 640                         | 50.0                              | 42.5                               | 45.8 ± 0.1                           | 0.75 ± 0.00                                         | 11.6                     | 43.1                    |
-        | YOLO27m-seg | 640                         | 55.5                              | 47.3                               | 107.7 ± 0.2                          | 1.21 ± 0.00                                         | 26.9                     | 114.2                   |
-        | YOLO27l-seg | 640                         | 60.0                              | 50.8                               | 202.0 ± 0.7                          | 2.11 ± 0.00                                         | 75.2                     | 220.8                   |
+        | YOLO27m-seg | 640                         | 55.6                              | 47.4                               | 107.7 ± 0.2                          | 1.21 ± 0.00                                         | 27.0                     | 114.2                   |
+        | YOLO27l-seg | 640                         | 60.1                              | 50.8                               | 202.0 ± 0.7                          | 2.11 ± 0.00                                         | 75.2                     | 220.8                   |
 
     === "Semantic Segmentation (Cityscapes)"
 
@@ -168,10 +170,10 @@ validation uses rectangular batches (`rect=True`).
 
         | Model       | size<br><sup>(pixels)</sup> | mIoU<sup>val</sup> | Speed<br><sup>CPU ONNX<br>(ms)</sup> | Speed<br><sup>RTX PRO 6000 TensorRT11<br>(ms)</sup> | params<br><sup>(M)</sup> | FLOPs<br><sup>(B)</sup> |
         | ----------- | --------------------------- | ------------------ | ------------------------------------ | --------------------------------------------------- | ------------------------ | ----------------------- |
-        | YOLO27n-sem | 1024 &times; 2048           | 78.8               | 95.6 ± 3.0                           | 0.70 ± 0.00                                         | 2.0                      | 34.0                    |
-        | YOLO27s-sem | 1024 &times; 2048           | 81.2               | 169.6 ± 0.9                          | 1.21 ± 0.00                                         | 7.8                      | 131.5                   |
-        | YOLO27m-sem | 1024 &times; 2048           | 82.4               | 336.9 ± 2.8                          | 2.18 ± 0.00                                         | 16.1                     | 385.4                   |
-        | YOLO27l-sem | 1024 &times; 2048           | 83.8               | 787.1 ± 2.2                          | 5.56 ± 0.00                                         | 44.8                     | 1085.8                  |
+        | YOLO27n-sem | 1024 &times; 2048           | 79.4               | 95.6 ± 3.0                           | 0.70 ± 0.00                                         | 2.0                      | 34.0                    |
+        | YOLO27s-sem | 1024 &times; 2048           | 81.8               | 169.6 ± 0.9                          | 1.21 ± 0.00                                         | 7.8                      | 131.5                   |
+        | YOLO27m-sem | 1024 &times; 2048           | 83.2               | 336.9 ± 2.8                          | 2.18 ± 0.00                                         | 16.1                     | 385.4                   |
+        | YOLO27l-sem | 1024 &times; 2048           | 84.1               | 787.1 ± 2.2                          | 5.56 ± 0.00                                         | 44.8                     | 1085.8                  |
 
     === "Depth Estimation (NYU Depth V2)"
 
@@ -201,8 +203,8 @@ validation uses rectangular batches (`rect=True`).
 
         | Model        | size<br><sup>(pixels)</sup> | mAP<sup>pose</sup><sub>50-95</sub> | mAP<sup>pose</sup><sub>50</sub> | Speed<br><sup>CPU ONNX<br>(ms)</sup> | Speed<br><sup>RTX PRO 6000 TensorRT11<br>(ms)</sup> | params<br><sup>(M)</sup> | FLOPs<br><sup>(B)</sup> |
         | ------------ | --------------------------- | ---------------------------------- | ------------------------------- | ------------------------------------ | --------------------------------------------------- | ------------------------ | ----------------------- |
-        | YOLO27n-pose | 640                         | 60.3                               | 85.0                            | 19.6 ± 0.1                           | 0.48 ± 0.00                                         | 3.1                      | 9.2                     |
-        | YOLO27s-pose | 640                         | 66.7                               | 88.6                            | 36.6 ± 0.2                           | 0.69 ± 0.00                                         | 11.2                     | 31.1                    |
+        | YOLO27n-pose | 640                         | 61.0                               | 85.8                            | 19.6 ± 0.1                           | 0.48 ± 0.00                                         | 3.1                      | 9.2                     |
+        | YOLO27s-pose | 640                         | 66.6                               | 88.5                            | 36.6 ± 0.2                           | 0.69 ± 0.00                                         | 11.2                     | 31.1                    |
         | YOLO27m-pose | 640                         | 73.3                               | 91.0                            | 85.8 ± 0.9                           | 1.14 ± 0.01                                         | 24.6                     | 68.1                    |
         | YOLO27l-pose | 640                         | 76.1                               | 92.4                            | 203.9 ± 4.0                          | 2.26 ± 0.01                                         | 74.2                     | 183.3                   |
 
@@ -298,20 +300,8 @@ feature fusion, and a query-based detector that produces final detections direct
 
 ### When will YOLO27 be available?
 
-YOLO27 is undergoing final R&D, with a launch anticipated later this year. No launch date has been set. Model weights and implementation code are not publicly available yet.
+YOLO27 is undergoing final R&D, with a launch anticipated in early 2027. No launch date has been set. Model weights and implementation code are not publicly available yet.
 
 ### How do I get started with YOLO27?
 
-Once YOLO27 is released, see [Quickstart](../quickstart.md) to install or update the `ultralytics` package, then load a model as shown below. This example is for use after release:
-
-```python
-from ultralytics import YOLO
-
-# Load a pretrained YOLO27 nano model
-model = YOLO("yolo27n.pt")
-
-# Run inference on an image
-results = model("image.jpg")
-```
-
-See [Usage Examples](#usage-examples) for training and inference examples, or the [Val](../modes/val.md) and [Export](../modes/export.md) guides for those modes.
+For a runnable baseline today, follow [Quickstart](../quickstart.md) with `yolo26n.pt`. Once YOLO27 ships, check the [usage examples](#usage-examples) for the required package version and model names before changing your application.

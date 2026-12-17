@@ -71,7 +71,7 @@ class Profile(contextlib.ContextDecorator):
     def time(self):
         """Return the current time with accelerator synchronization if applicable."""
         if self.accelerator is not None:
-            self.accelerator.synchronize(self.device)
+            self.accelerator.current_stream(self.device).synchronize()  # a device sync breaks CUDA graph captures
         return time.perf_counter()
 
 
@@ -108,8 +108,8 @@ def merge_tiles(
                 output[y1:y2, x1:x2] = torch.where(weight > current, pred[key], output[y1:y2, x1:x2])
                 weights[y1:y2, x1:x2] = torch.maximum(weight, current)
             else:
-                output[y1:y2, x1:x2] += pred[key] * weight
-                weights[y1:y2, x1:x2] += weight
+                output[y1:y2, x1:x2].add_(pred[key] * weight)
+                weights[y1:y2, x1:x2].add_(weight)
         return {key: output if discrete else output / weights}
 
     boxes = torch.cat([p["bboxes"] for p in predictions]).float()
@@ -117,9 +117,9 @@ def merge_tiles(
     regions = boxes.new_tensor(windows)
     own = torch.cat([r.expand(len(p["bboxes"]), 4) for r, p in zip(regions, predictions)])  # MPS-safe when empty
     offsets = own[:, :2]
-    boxes[:, :2] += offsets
+    boxes[:, :2].add_(offsets)
     if not rotated:
-        boxes[:, 2:4] += offsets
+        boxes[:, 2:4].add_(offsets)
     corners = xywhr2xyxyxyxy(boxes) if rotated else boxes.reshape(-1, 2, 2)
     extent = torch.cat((corners.amin(1), corners.amax(1)), 1)
     # A box touching an interior window edge is a cut fragment when another window sees it clear of its own interior
@@ -144,8 +144,8 @@ def merge_tiles(
         keep = keep[nms_boxes(candidates[keep], output["conf"][keep].float(), iou, rotated=rotated)][:max_det]
     output = {"bboxes": boxes[keep], **{k: v[keep] for k, v in output.items()}}
     if "keypoints" in first:
-        keypoints = torch.cat([p["keypoints"] for p in predictions])[keep].clone()
-        keypoints[..., :2] += offsets[keep, None]
+        keypoints = torch.cat([p["keypoints"] for p in predictions])[keep]
+        keypoints[..., :2].add_(offsets[keep, None])
         output["keypoints"] = keypoints
     if tiles := [(p["masks"], window) for p, window in zip(predictions, windows) if "masks" in p]:
         template, (x1, y1, x2, y2) = tiles[0]
@@ -193,22 +193,22 @@ def segment2box(segment: np.ndarray, width: int = 640, height: int = 640) -> np.
     start, delta = segment, np.roll(segment, -1, axis=0) - segment
     with np.errstate(divide="ignore", invalid="ignore"):
         t = (bounds - start[:, axes]) / delta[:, axes]
-        inter = start[:, None, :] + t[:, :, None] * delta[:, None, :]
-    other = inter[:, np.arange(4), 1 - axes]
+        i, j = ((t >= 0) & (t <= 1)).nonzero()  # only edges i that reach boundary line j can intersect it
+        inter = start[i] + t[i, j, None] * delta[i]
+    other = inter[np.arange(len(j)), 1 - axes[j]]
     corners = np.array(((0, 0), (width, 0), (0, height), (width, height)), dtype=segment.dtype)
     contour = segment.astype(np.float32)
     points = np.concatenate(
         (
             segment[(x >= 0) & (y >= 0) & (x <= width) & (y <= height)],
-            inter[(t >= 0) & (t <= 1) & (other >= 0) & (other <= lims)],
+            inter[(other >= 0) & (other <= lims[j])],
             corners[[cv2.pointPolygonTest(contour, tuple(map(float, p)), False) >= 0 for p in corners]],
         )
     )
-    return (
-        np.array([*points.min(0), *points.max(0)], dtype=segment.dtype)
-        if len(points)
-        else np.zeros(4, dtype=segment.dtype)
-    )
+    if not len(points):
+        return np.zeros(4, dtype=segment.dtype)
+    x, y = points[:, 0], points[:, 1]  # per-column reductions are much faster than points.min(0) on (N, 2)
+    return np.array([x.min(), y.min(), x.max(), y.max()], dtype=segment.dtype)
 
 
 def scale_boxes(
@@ -236,6 +236,8 @@ def scale_boxes(
         (torch.Tensor | np.ndarray): Rescaled bounding boxes in the same format as input, clipped to img0_shape for xyxy
             boxes.
     """
+    if not len(boxes):
+        return boxes
     if ratio_pad is None:  # calculate from img0_shape
         gain = min(img1_shape[0] / img0_shape[0], img1_shape[1] / img0_shape[1])  # gain  = old / new
         new_h, new_w = (max(round(x * gain), 1) for x in img0_shape[:2])  # LetterBox rounds each side
@@ -245,16 +247,20 @@ def scale_boxes(
         gain_y, gain_x = ratio_pad[0]
         pad_x, pad_y = ratio_pad[1]
 
-    if padding:
-        boxes[..., 0] -= pad_x  # x padding
-        boxes[..., 1] -= pad_y  # y padding
-        if not xywh:
-            boxes[..., 2] -= pad_x  # x padding
-            boxes[..., 3] -= pad_y  # y padding
-    boxes[..., 0] /= gain_x
-    boxes[..., 1] /= gain_y
-    boxes[..., 2] /= gain_x
-    boxes[..., 3] /= gain_y
+    for axis, pad, gain in ((0, pad_x, gain_x), (1, pad_y, gain_y)):
+        if isinstance(boxes, torch.Tensor):
+            coords = boxes[..., axis:4:2]
+            if padding and pad:
+                (coords[..., :1] if xywh else coords).sub_(pad)
+            if gain != 1:
+                coords.div_(gain)
+        else:  # Individual NumPy columns preserve scalar precision and scale efficiently on strided arrays.
+            for i in (axis, axis + 2):
+                coord = boxes[..., i]
+                if padding and pad and (not xywh or i < 2):
+                    coord -= pad
+                if gain != 1:
+                    coord /= gain
     return boxes if xywh else clip_boxes(boxes, img0_shape)
 
 
@@ -284,20 +290,19 @@ def clip_boxes(boxes, shape):
         (torch.Tensor | np.ndarray): Clipped bounding boxes.
     """
     h, w = shape[:2]  # supports both HWC or HW shapes
-    if isinstance(boxes, torch.Tensor):  # faster individually
+    if isinstance(boxes, torch.Tensor):
         if NOT_MACOS14 and not (boxes.device.type == "mps" and check_version(TORCH_VERSION, "<2.5.0")):
-            boxes[..., 0].clamp_(0, w)  # x1
-            boxes[..., 1].clamp_(0, h)  # y1
-            boxes[..., 2].clamp_(0, w)  # x2
-            boxes[..., 3].clamp_(0, h)  # y2
+            boxes[..., 0:4:2].clamp_(0, w)  # x1, x2
+            boxes[..., 1:4:2].clamp_(0, h)  # y1, y2
         else:  # MPS strided in-place bug on macOS 14 or torch<2.5
             boxes[..., 0] = boxes[..., 0].clamp(0, w)
             boxes[..., 1] = boxes[..., 1].clamp(0, h)
             boxes[..., 2] = boxes[..., 2].clamp(0, w)
             boxes[..., 3] = boxes[..., 3].clamp(0, h)
-    else:  # np.array (faster grouped)
-        boxes[..., [0, 2]] = boxes[..., [0, 2]].clip(0, w)  # x1, x2
-        boxes[..., [1, 3]] = boxes[..., [1, 3]].clip(0, h)  # y1, y2
+    else:  # np.ndarray
+        for i, limit in enumerate((w, h, w, h)):
+            col = boxes[..., i]
+            col.clip(0, limit, out=col, casting="unsafe")  # fractional limits may clip integer boxes
     return boxes
 
 
@@ -340,7 +345,12 @@ def xyxy2xywh(x):
     if isinstance(x, (list, tuple)):
         x = np.asarray(x, dtype=np.float32)  # float so odd integer boxes keep fractional centers
     assert x.shape[-1] == 4, f"input shape last dimension expected 4 but input shape is {x.shape}"
-    y = empty_like(x)  # faster than clone/copy
+    y = empty_like(x)
+    if isinstance(x, torch.Tensor):
+        lo, hi = x.chunk(2, -1)
+        y[..., :2] = (lo + hi) / 2
+        y[..., 2:] = hi - lo
+        return y
     x1, y1, x2, y2 = x[..., 0], x[..., 1], x[..., 2], x[..., 3]
     y[..., 0] = (x1 + x2) / 2  # x center
     y[..., 1] = (y1 + y2) / 2  # y center
@@ -352,8 +362,7 @@ def xyxy2xywh(x):
 def xywh2xyxy(x):
     """Convert bounding box coordinates from (x, y, width, height) format to (x1, y1, x2, y2) format.
 
-    (x, y) is the box center, (x1, y1) is the top-left corner, and (x2, y2) is the bottom-right corner. Note: ops per 2
-    channels faster than per channel.
+    (x, y) is the box center, (x1, y1) is the top-left corner, and (x2, y2) is the bottom-right corner.
 
     Args:
         x (np.ndarray | torch.Tensor | list | tuple): Input bounding box coordinates in (x, y, width, height) format.
@@ -364,11 +373,14 @@ def xywh2xyxy(x):
     if isinstance(x, (list, tuple)):
         x = np.asarray(x, dtype=np.float32)  # float so odd integer boxes keep fractional centers
     assert x.shape[-1] == 4, f"input shape last dimension expected 4 but input shape is {x.shape}"
-    y = empty_like(x)  # faster than clone/copy
-    xy = x[..., :2]  # centers
-    wh = x[..., 2:] / 2  # half width-height
-    y[..., :2] = xy - wh  # top left xy
-    y[..., 2:] = xy + wh  # bottom right xy
+    y = empty_like(x)
+    if isinstance(x, torch.Tensor):
+        xy, wh = x[..., :2], x[..., 2:] / 2
+        y[..., :2], y[..., 2:] = xy - wh, xy + wh
+    else:
+        for i in range(2):
+            center, half = x[..., i], x[..., i + 2] / 2
+            y[..., i], y[..., i + 2] = center - half, center + half
     return y
 
 
@@ -525,15 +537,11 @@ def xywhr2xyxyxyxy(x):
     ctr = x[..., :2]
     w, h, angle = (x[..., i : i + 1] for i in range(2, 5))
     cos_value, sin_value = cos(angle), sin(angle)
-    vec1 = [w / 2 * cos_value, w / 2 * sin_value]
-    vec2 = [-h / 2 * sin_value, h / 2 * cos_value]
-    vec1 = cat(vec1, -1)
-    vec2 = cat(vec2, -1)
-    pt1 = ctr + vec1 + vec2
-    pt2 = ctr + vec1 - vec2
-    pt3 = ctr - vec1 - vec2
-    pt4 = ctr - vec1 + vec2
-    return stack([pt1, pt2, pt3, pt4], -2)
+    w = w / 2
+    vec1 = cat([w * cos_value, w * sin_value], -1)
+    vec2 = cat([-h / 2 * sin_value, h / 2 * cos_value], -1)
+    right, left = ctr + vec1, ctr - vec1
+    return stack([right + vec2, right - vec2, left - vec2, left + vec2], -2)
 
 
 def ltwh2xyxy(x):
@@ -577,13 +585,16 @@ def resample_segments(segments, n: int = 1000):
     Returns:
         (list): Resampled segments, each an (n, 2) array (segments already of length n are left unchanged).
     """
+    grids = {}  # sample points per closed segment length, shared by all segments of that length
     for i, s in enumerate(segments):
         if len(s) == n:
             continue
         s = np.concatenate((s, s[0:1, :]), axis=0)
-        x = np.linspace(0, len(s) - 1, n - len(s) if len(s) < n else n)
-        xp = np.arange(len(s))
-        x = np.insert(x, np.searchsorted(x, xp), xp) if len(s) < n else x
+        if len(s) not in grids:
+            x = np.linspace(0, len(s) - 1, n - len(s) if len(s) < n else n)
+            xp = np.arange(len(s))
+            grids[len(s)] = (np.insert(x, np.searchsorted(x, xp), xp) if len(s) < n else x), xp
+        x, xp = grids[len(s)]
         segments[i] = (
             np.concatenate([np.interp(x, xp, s[:, i]) for i in range(2)], dtype=np.float32).reshape(2, -1).T
         )  # segment xy
@@ -608,8 +619,12 @@ def crop_mask(masks: torch.Tensor, boxes: torch.Tensor) -> torch.Tensor:
     c = torch.arange(h, device=masks.device, dtype=x1.dtype)[None, :, None]  # rows (1,h,1)
     # Apply the column and row masks separately and in place: the box region is separable, so this avoids ever
     # materializing the full (n, h, w) boolean grid the combined product would build, and has no per-mask Python loop.
-    masks *= (r >= x1) * (r < x2)  # zero columns outside the box
-    masks *= (c >= y1) * (c < y2)  # zero rows outside the box
+    cols, rows = (r >= x1) * (r < x2), (c >= y1) * (c < y2)  # columns and rows inside the box
+    if masks.device.type == "cpu" and masks.dtype in {torch.uint8, torch.bool}:  # byte AND is ~10x faster than * on CPU
+        masks.view(torch.uint8).bitwise_and_(-cols.byte()).bitwise_and_(-rows.byte())
+    else:
+        masks *= cols
+        masks *= rows
     return masks
 
 
@@ -679,9 +694,8 @@ def process_mask_native(protos, masks_in, bboxes, shape):
     # Upsampling all N masks at once allocates an N*H*W float intermediate (~9 GB on a large image with many
     # detections), which OOMs the worker. Upsample in chunks bounded by a pixel budget, thresholding each chunk to
     # uint8 immediately so the float intermediate stays small, then crop the assembled uint8 stack.
-    gain = min(4 * mh / h, 4 * mw / w)
-    pad = (4 * mh - max(round(h * gain), 1)) | (4 * mw - max(round(w * gain), 1))  # input-size letterbox padding
-    f = 4 // math.gcd(4, pad | pad // 2)  # smallest upsample (1, 2 or 4) that crops the padding on whole pixels
+    top, left, ch, cw = letterbox_span((4 * mh, 4 * mw), shape)  # the frame inside the model input
+    f = 4 // math.gcd(4, top | left | (4 * mh - ch) | (4 * mw - cw))  # smallest upsample (1, 2 or 4) cropping it whole
     n, masks = max(1, 16_000_000 // (h * w + f * f * mh * mw)), coeffs.new_empty((len(coeffs), h, w), dtype=torch.uint8)
     for i, c in zip(range(0, len(masks), n), coeffs.view(1, -1, mh, mw).split(n, 1)):  # fill one preallocated stack
         c = scale_masks(F.interpolate(c, scale_factor=f, mode="bilinear") if f > 1 else c, shape)[0]
@@ -712,14 +726,14 @@ def process_mask_local(protos, masks_in, bboxes, shape):
     h, w = shape
     dev = bboxes.device
     top, left, ch, cw = letterbox_span((4 * mh, 4 * mw), shape)  # the frame inside the model input
+    e = math.gcd(4, top | left | (4 * mh - ch) | (4 * mw - cw)) / 2  # half the pixel process_mask_native upsamples to
     # Prototype coordinate of every frame column and row, as bilinear interpolation with align_corners=False samples
-    # it, clamped to the prototypes centered on the frame so that letterbox padding never bleeds into a mask edge
-    fx = ((torch.arange(w, device=dev) + 0.5) * (cw / w) + left).clamp_(left + 2, left + cw - 2) / 4 - 0.5
-    fy = ((torch.arange(h, device=dev) + 0.5) * (ch / h) + top).clamp_(top + 2, top + ch - 2) / 4 - 0.5
+    # it, clamped as process_mask_native samples it: inside the frame by e and on the prototypes (ix + 1 clamps the end)
+    fx = ((torch.arange(w, device=dev) + 0.5) * (cw / w) + left).clamp_(max(left + e, 2), left + cw - e) / 4 - 0.5
+    fy = ((torch.arange(h, device=dev) + 0.5) * (ch / h) + top).clamp_(max(top + e, 2), top + ch - e) / 4 - 0.5
     ix, iy = fx.long(), fy.long()
     fx, fy = fx - ix, fy - iy  # interpolation weights
-    x1, y1, x2, y2 = bboxes.ceil().long().unbind(1)  # the pixels crop_mask keeps: x1 <= column < x2
-    x1, y1, x2, y2 = x1.clamp_(0, w), y1.clamp_(0, h), x2.clamp_(0, w), y2.clamp_(0, h)
+    x1, y1, x2, y2 = clip_boxes(bboxes.ceil().long(), shape).unbind(1)  # x1 <= column < x2
     bw, bh = (x2 - x1).clamp_(min=0), (y2 - y1).clamp_(min=0)
     area = bw * bh
     order = area.argsort()  # similar boxes share a padded batch
@@ -794,7 +808,14 @@ def scale_masks(
         theta = masks.new_tensor([[[sw, 0, sw - 1], [0, sh, sh - 1]]])
         grid = F.affine_grid(theta, (1, 1, im0_h, im0_w), align_corners=False).expand(len(masks), -1, -1, -1)
         return F.grid_sample(masks, grid, mode=mode, padding_mode="border", align_corners=False)
-    return F.interpolate(masks[..., top:bottom, left:right].float(), shape, mode=mode)  # NCHW masks
+    masks = masks[..., top:bottom, left:right]
+    if masks.shape[-2:] == (im0_h, im0_w):
+        return masks.to(torch.float32, copy=True)
+    masks = masks.float()
+    if mode == "bilinear" and masks.is_cuda and not torch.is_grad_enabled():
+        # CUDA bilinear forward is deterministic. F.interpolate decomposes it to provide a deterministic backward.
+        return torch.ops.aten.upsample_bilinear2d(masks, (im0_h, im0_w), False)
+    return F.interpolate(masks, shape, mode=mode)
 
 
 def scale_coords(img1_shape, coords, img0_shape, ratio_pad=None, normalize: bool = False, padding: bool = True):
@@ -823,15 +844,16 @@ def scale_coords(img1_shape, coords, img0_shape, ratio_pad=None, normalize: bool
         gain_y, gain_x = ratio_pad[0]
         pad = ratio_pad[1]
 
+    x, y = coords[..., 0], coords[..., 1]
     if padding:
-        coords[..., 0] -= pad[0]  # x padding
-        coords[..., 1] -= pad[1]  # y padding
-    coords[..., 0] /= gain_x
-    coords[..., 1] /= gain_y
-    coords = clip_coords(coords, img0_shape)
+        x -= pad[0]
+        y -= pad[1]
+    x /= gain_x
+    y /= gain_y
+    clip_coords(coords, img0_shape)
     if normalize:
-        coords[..., 0] /= img0_w  # width
-        coords[..., 1] /= img0_h  # height
+        x /= img0_w
+        y /= img0_h
     return coords
 
 
@@ -895,7 +917,7 @@ def convert_torch2numpy_batch(batch: torch.Tensor) -> np.ndarray:
     Returns:
         (np.ndarray): Output NumPy array batch with shape (Batch, Height, Width, Channels) and dtype uint8.
     """
-    return (batch.permute(0, 2, 3, 1).contiguous() * 255).clamp(0, 255).byte().cpu().numpy()
+    return (batch.permute(0, 2, 3, 1) * 255).clamp_(0, 255).byte().contiguous().cpu().numpy()  # copy only uint8
 
 
 def clean_str(s):
@@ -918,14 +940,13 @@ def empty_like(x):
 _assignment_solver = None  # resolved once on first call: SciPy's solver if installed, else the NumPy fallback
 
 
-def linear_sum_assignment(cost_matrix):
+def linear_sum_assignment(cost_matrix, *, fallback=None):
     """Solve the rectangular linear sum assignment problem (minimum-cost one-to-one matching).
 
-    Uses `scipy.optimize.linear_sum_assignment` when SciPy is installed (faster compiled C++ solver), and otherwise
-    falls back to an equivalent pure-NumPy implementation of the same modified Jonker-Volgenant shortest augmenting path
-    algorithm (Crouse 2016). This keeps SciPy out of Ultralytics' required dependencies while preserving its speed when
-    present. SciPy is imported lazily so it never slows `import ultralytics`. For a rectangular matrix only min(rows,
-    columns) entries are matched.
+    Uses `scipy.optimize.linear_sum_assignment` when SciPy is installed, otherwise uses the supplied fallback or an
+    equivalent pure-NumPy implementation of the modified Jonker-Volgenant shortest augmenting path algorithm (Crouse
+    2016). SciPy is imported lazily and is optional. For a rectangular matrix only min(rows, columns) entries are
+    matched.
 
     The NumPy fallback supports `+inf` as a forbidden assignment and raises `ValueError("cost matrix is infeasible")`
     when no assignment exists; callers must sanitize `NaN` and `-inf`. The two backends may return a different
@@ -934,15 +955,16 @@ def linear_sum_assignment(cost_matrix):
     The NumPy fallback is validated against SciPy with exact optimal-cost parity across ~6.9k randomized cases (every
     shape including empty/tall/wide, ties, negatives, IoU- and RT-DETR-style matrices, `maximize` via negation,
     torch-tensor input) plus ~2k independent brute-force global-optimum checks. SciPy's compiled inner loop is faster,
-    but at the call-site sizes (smaller dimension = object count) the fallback runs in well under a millisecond:
+    but with up to about 100 objects (the smaller dimension) the fallback runs in well under a millisecond:
 
         cost matrix   NumPy   SciPy
-        300 x 20      0.2ms   0.02ms
-        300 x 80      0.6ms   0.1ms
-        300 x 300     28ms    1.5ms
+        300 x 20      0.02ms  0.01ms
+        300 x 80      0.11ms  0.06ms
+        300 x 300     6.2ms   1.6ms
 
     Args:
         cost_matrix (np.ndarray | torch.Tensor): Cost matrix with shape (N, M); `+inf` forbids assignments.
+        fallback (Callable | None): Solver to use when SciPy is unavailable. Defaults to the NumPy solver.
 
     Returns:
         row_ind (np.ndarray): Row indices of the optimal assignment, sorted ascending, with length min(N, M).
@@ -962,7 +984,10 @@ def linear_sum_assignment(cost_matrix):
             _assignment_solver = solver
         except ImportError:
             _assignment_solver = _linear_sum_assignment_numpy
-    return _assignment_solver(np.asarray(cost_matrix, dtype=np.float64))
+    cost = np.asarray(cost_matrix, dtype=np.float64)
+    if _assignment_solver is _linear_sum_assignment_numpy and fallback is not None:
+        return fallback(cost)
+    return _assignment_solver(cost)
 
 
 def _linear_sum_assignment_numpy(a):
@@ -981,33 +1006,33 @@ def _linear_sum_assignment_numpy(a):
     transposed = n > m
     if transposed:
         a, n, m = a.T, m, n  # ensure rows <= columns
-    u, v = np.zeros(n + 1), np.zeros(m + 1)  # row and column dual potentials
-    p, way = np.zeros(m + 1, np.intp), np.zeros(m + 1, np.intp)  # column->row matches and path pointers
+    v, p = np.zeros(m), np.zeros(m, np.intp)  # column dual potentials and column->row matches (0 is free)
     for i in range(1, n + 1):
-        p[0], j0 = i, 0
-        minv, used = np.full(m + 1, np.inf), np.zeros(m + 1, bool)
-        while True:  # grow a shortest augmenting path from row i
-            used[j0] = True
-            i0 = p[j0]
-            cur = a[i0 - 1] - u[i0] - v[1:]
-            improve = (~used[1:]) & (cur < minv[1:])
-            minv[1:][improve], way[1:][improve] = cur[improve], j0
-            candidates = np.where(used[1:], np.inf, minv[1:])
-            j1 = int(np.argmin(candidates)) + 1
-            delta = candidates[j1 - 1]
+        minv, cols = a[i - 1] - v, []  # path costs from the new row and columns visited by its path
+        for _ in range(i):  # grow a shortest augmenting path from row i
+            j0 = int(minv.argmin())
+            delta = minv[j0]
             if delta == np.inf:
                 raise ValueError("cost matrix is infeasible")
-            u[p[used]] += delta
-            v[used] -= delta
-            minv[~used] -= delta
-            j0 = j1
-            if p[j0] == 0:
+            if not p[j0]:
                 break
-        while j0:  # augment along the path
-            p[j0] = p[way[j0]]
-            j0 = way[j0]
-    cols = np.nonzero(p[1:])[0]
-    rows = p[1:][cols] - 1
+            if not cols:
+                vm, dist, costs = v.copy(), [], [minv.copy()]  # vm: column potentials, -inf on visited columns
+            cols.append(j0)
+            dist.append(delta)
+            vm[j0], minv[j0] = -np.inf, np.inf
+            row = a[p[j0] - 1]
+            cur = row - vm
+            cur -= row[j0] - v[j0] - delta
+            costs.append(cur)
+            np.minimum(minv, cur, out=minv)
+        if cols:
+            v[cols] += np.subtract(dist, delta)
+            while k := next(k for k, c in enumerate(costs) if c[j0] == delta):  # augment along the path
+                p[j0], j0, delta = p[cols[k - 1]], cols[k - 1], dist[k - 1]
+        p[j0] = i
+    cols = np.nonzero(p)[0]
+    rows = p[cols] - 1
     row_ind, col_ind = (cols, rows) if transposed else (rows, cols)
     order = np.argsort(row_ind, kind="stable")  # match scipy's row-sorted output
     return row_ind[order].astype(np.intp), col_ind[order].astype(np.intp)

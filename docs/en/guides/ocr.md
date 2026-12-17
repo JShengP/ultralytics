@@ -1,19 +1,24 @@
 ---
-title: YOLO OCR - Scene Text Detection and Recognition with YOLO26
+title: YOLO-OCR - Scene Text Detection and Recognition with YOLO26
 comments: true
-description: Run YOLO OCR to detect, read, and order scene and document text at any rotation with Ultralytics YOLO26-Text detectors and PP-OCRv6, or read pre-cropped text lines in batches.
-keywords: Ultralytics, YOLO OCR, YOLO26, OCR, scene text, document OCR, text detection, text recognition, TextRecognizer, text line recognition, PP-OCRv6, PP-OCRv5, Korean OCR, Cyrillic OCR, Arabic OCR, ONNX Runtime
+description: Run YOLO-OCR to detect, read, and order scene and document text at any rotation with Ultralytics YOLO26-Text detectors and PP-OCRv6, or read pre-cropped text lines in batches.
+keywords: Ultralytics, YOLO-OCR, YOLO26, OCR, scene text, document OCR, text detection, text recognition, TextRecognizer, text line recognition, PP-OCRv6, PP-OCRv5, Korean OCR, Cyrillic OCR, Arabic OCR, ONNX Runtime
 ---
 
-# Scene Text OCR using Ultralytics YOLO26
+# Ultralytics YOLO-OCR for Scene and Document Text
 
 ## What is Scene Text OCR?
 
-Optical character recognition (OCR) detects and reads text in images. The [OCR solution](../reference/solutions/ocr.md)
-combines an Ultralytics YOLO26-Text detector with PaddleOCR's PP-OCRv6 recognizer, run on ONNX Runtime. It reads
-photos, documents, and screenshots at any rotation and returns every word with its line in reading order. See
+[Ultralytics YOLO-OCR](https://www.yolo-ocr.ai/) reads text in photos, screenshots, and scanned pages. The [Python solution](../reference/solutions/ocr.md)
+combines an Ultralytics YOLO26-Text detector with PaddleOCR's PP-OCRv6 recognizer, run on ONNX Runtime. It returns each word with its line in reading order, even when the page is rotated. See
 [Supported Languages](#supported-languages) for the scripts PP-OCRv6 can read, and the PaddleOCR language models for
 Korean, Cyrillic, Arabic, Devanagari, Thai, and other scripts.
+
+Select the parcel below to read its shipping label. The demo groups words into lines and shows the mean detection
+confidence for each line. In Python, [`result.texts`](#ocr-results) gives you individual words and separate scores for
+detection and recognition. To process a whole PDF, [render each page as an image](https://www.ultralytics.com/blog/yolo-ocr-python#read-a-pdf).
+
+<yolo-ocr></yolo-ocr>
 
 |                                                         Input                                                          |                                                                        OCR result: 113 words in 23 lines                                                                        |
 | :--------------------------------------------------------------------------------------------------------------------: | :-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------: |
@@ -24,6 +29,17 @@ boxes and labels are drawn from `result.texts`.
 
 Detection and recognition remain separate components, so you can pair any text detector with PP-OCRv6 or your own
 recognition model.
+
+<p align="center">
+  <br>
+  <iframe loading="lazy" width="720" height="405" src="https://www.youtube.com/embed/9icGUXrlcMs"
+    title="YouTube video player" frameborder="0"
+    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+    allowfullscreen>
+  </iframe>
+  <br>
+  <strong>Watch:</strong> How to Extract Text from Images with Ultralytics YOLO-OCR | Python Tutorial | New OCR 🚀
+</p>
 
 ## Why Use Scene Text OCR?
 
@@ -45,7 +61,7 @@ dependencies.
     Recognition on ONNX Runtime, the default, requires Python 3.11 or newer. On Python 3.8 to 3.10, pass a
     [custom recognizer](#use-a-custom-recognizer).
 
-!!! example "Scene Text OCR using Ultralytics YOLO26"
+!!! example "Read text with Ultralytics YOLO-OCR"
 
     === "CLI"
 
@@ -79,30 +95,30 @@ text; use Python to work with the [results](#ocr-results).
 
 The YOLO26-Text family provides `n`, `s`, `m`, `l`, and `x` OBB checkpoints, which download automatically, for example
 `solutions.OCR(model="yolo26s-text.pt")`. The `model` and `imgsz` rows cite the [benchmarks](#benchmarks) below; the
-recognition-unit and `max_det` rows come from an earlier test on HierText validation photos, PDF pages scored against
-their text layers, and screenshots:
+recognition-unit row comes from an earlier test on HierText validation photos, PDF pages scored against their text
+layers, and screenshots:
 
-| Setting          | Default        | Benchmark result                                                                                                                                                                                   |
-| ---------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`          | `yolo26x-text` | Highest word F1 of the five checkpoints in the [benchmarks](#benchmarks): 77.4 at `imgsz=1280`, with `yolo26l-text` at 76.6.                                                                       |
-| `imgsz`          | `1280`         | With `yolo26x-text` in the [benchmarks](#benchmarks), word F1 is 75.1 at 960, 77.4 at 1280, and 78.0 at 1920 on photos of up to 1600 pixels. Smaller images run at their own size, never upscaled. |
-| Recognition unit | Word           | Reading words one by one beats reading whole lines by 4 F1 points on photos.                                                                                                                       |
-| `max_det`        | `1000`         | A dense document page holds more than the default 300 words.                                                                                                                                       |
+| Setting          | Default        | Benchmark result                                                                                                                             |
+| ---------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`          | `yolo26x-text` | Highest word F1 of the five checkpoints in the [benchmarks](#benchmarks): 77.4 at `imgsz=1280`, with `yolo26l-text` at 76.6.                 |
+| `imgsz`          | `1280`         | With `yolo26x-text` in the [benchmarks](#benchmarks), word F1 is 75.1 at 960, 77.4 at 1280, and 78.0 at 1920 on photos of up to 1600 pixels. |
+| Recognition unit | Word           | Reading words one by one beats reading whole lines by 4 F1 points on photos.                                                                 |
 
 To train your own OBB text detector, use the [Scene Text OBB dataset](../datasets/obb/scene-text.md), which combines
 COCO-Text and HierText word annotations.
 
 ### `OCR` Arguments
 
-Here's a table with the `OCR` arguments:
-
-{% from "macros/solutions-args.md" import param_table %}
-{{ param_table(["model", "recognizer", "line_width", "verbose"]) }}
-
-Additionally, the following visualization settings are supported:
-
-{% from "macros/visualization-args.md" import param_table %}
-{{ param_table(["show", "show_conf", "show_labels"]) }}
+| Argument      | Type                      | Default             | Description                                                                                                                                                                        |
+| ------------- | ------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`       | `str`                     | `'yolo26x-text.pt'` | Text detector. You can also [use your own detection, OBB, or segmentation model](#read-text-inside-your-own-detections) with one word or line per region.                          |
+| `imgsz`       | `int`, `tuple`, or `list` | `1280`              | For an integer, OCR rounds the longer side up to a multiple of 32 and caps the target at `imgsz`. A pair sets the target height and width.                                         |
+| `recognizer`  | `str` or `Callable`       | `'paddleocr'`       | PP-OCRv6 on ONNX Runtime. You can select [TensorRT](#choose-a-model-and-recognizer), a [language model](#supported-languages), or a [custom recognizer](#use-a-custom-recognizer). |
+| `line_width`  | `int`                     | `2`                 | Width of the text outlines in pixels.                                                                                                                                              |
+| `show`        | `bool`                    | `False`             | Display the annotated image in a window. Use `result.plot_im` in a notebook or on a headless server.                                                                               |
+| `show_labels` | `bool`                    | `True`              | Draw recognized text on the image. Turn this off to keep only the outlines.                                                                                                        |
+| `show_conf`   | `bool`                    | `True`              | Append recognition confidence to each visible text label.                                                                                                                          |
+| `verbose`     | `bool`                    | `True`              | Log the input shape, detection counts, and processing time.                                                                                                                        |
 
 `OCR` also passes the [inference arguments](../modes/predict.md#inference-arguments) `conf`, `iou`, `classes`, `device`,
 `imgsz`, `max_det`, and `quantize` to the detector; prediction arguments that are not [solution
@@ -117,7 +133,7 @@ best settings are candidates to validate on your own images:
 | Tested scenario            | Setting                                                                  | Measured                                                                                                      |
 | -------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
 | Default settings           | Defaults: `yolo26x-text.pt` and `recognizer="paddleocr"` at `imgsz=1280` | 77.4 word F1 in 106.3 ms per image                                                                            |
-| TensorRT recognizer        | `recognizer="tensorrt"` on an NVIDIA GPU                                 | 106.3 ms to 57.7 ms per image at the same 77.4 word F1, after a 31-second engine build                        |
+| TensorRT recognizer        | `recognizer="tensorrt"` on an NVIDIA GPU                                 | 106.3 ms to 57.7 ms per image at the same word F1 within 0.01 points, after a 31-second engine build          |
 | Smallest detector          | `model="yolo26n-text.pt"`                                                | Word F1 from 77.4 to 73.6 and latency from 106.3 ms to 93.6 ms, with a checkpoint of 5.7 MB instead of 126 MB |
 | English recognizer on CPU  | `recognizer="en_PP-OCRv5_mobile_rec"`                                    | 1540 ms to 835 ms per image on CPU with YOLO26x-Text; on the GPU run, word F1 from 77.4 to 73.1               |
 | Higher detector resolution | `imgsz=1920`                                                             | Word F1 from 77.4 to 78.0 over all 300 photos, 223 of which exceed 1280 pixels                                |
@@ -209,8 +225,8 @@ print([text["text"] for text in result.texts])
 ```
 
 The
-[number plate recognition notebook](https://github.com/ultralytics/notebooks/blob/main/notebooks/how-to-use-ultralytics-yolo-ocr-for-number-plate-recognition.ipynb)
-runs this setup on a video.
+[number plate recognition notebook in Colab](https://colab.research.google.com/github/ultralytics/notebooks/blob/main/notebooks/how-to-use-ultralytics-yolo-ocr-for-number-plate-recognition.ipynb)
+runs this setup on a video. You can also [view the source on GitHub](https://github.com/ultralytics/notebooks/blob/main/notebooks/how-to-use-ultralytics-yolo-ocr-for-number-plate-recognition.ipynb).
 
 ## Read Pre-Cropped Text Lines in Batches
 
@@ -233,12 +249,15 @@ The recognizer resizes each crop to 48 pixels high, sorts the crops by width, an
 default), so crops of similar width share a batch. Pass a model from [Read Other Scripts](#read-other-scripts) with its
 `.onnx` ending, such as `TextRecognizer("korean_PP-OCRv5_mobile_rec.onnx")`, to read another script.
 `TextRecognizer(device=0, engine=True)` reads with the same FP16 TensorRT engine as `recognizer="tensorrt"`, and like
-`OCR` it needs Python 3.11 or newer when it reads on ONNX Runtime.
+`OCR` it needs Python 3.11 or newer when it reads on ONNX Runtime. To skip the build on each device, pass an engine built
+earlier on the same TensorRT version and GPU, such as `TextRecognizer("PP-OCRv6_medium_rec-trt10.3.0.30-sm87.engine", device=0)`.
 
 !!! warning "Turn crops upright first"
 
-    `TextRecognizer` does not check orientation as `OCR` does. It reads a crop at least 1.5 times taller than wide turned
-    90° counterclockwise, which suits text that runs top to bottom, and an upside-down crop returns wrong text.
+    `TextRecognizer` does not check orientation as `OCR` does. It reads a crop at least 1.5 times taller than wide
+    turned 90° counterclockwise, and reads it again upright when that gives one character or none, keeping a non-empty
+    upright read, so a narrow word such as `I` and a word of two or more characters that runs top to bottom both read.
+    An upside-down crop returns wrong text.
 
 ## Use a Custom Recognizer
 
@@ -294,13 +313,13 @@ print(json.dumps(words))
 ```
 
 On the [benchmark](#benchmarks) photos, keeping words with a recognition confidence of at least 0.8 raised word
-precision from 77.7% to 86.8% and lowered recall from 77.2% to 76.1% with the default settings. Lines are ordered by
+precision from 77.6% to 86.8% and lowered recall from 77.3% to 76.2% with the default settings. Lines are ordered by
 baseline across the whole page, so a multi-column page is returned row by row rather than column by column.
 
 ## Benchmarks
 
-The benchmarks ran Ultralytics 8.4.216 on one **NVIDIA RTX PRO 6000 Blackwell Server Edition** GPU with ONNX Runtime
-1.32 and TensorRT 11.5, on 300 photos sampled evenly from the
+Accuracy was measured with Ultralytics 8.4.234 and latency with 8.4.216 on one **NVIDIA RTX PRO 6000 Blackwell Server
+Edition** GPU with ONNX Runtime 1.32 and TensorRT 11.5, on 300 photos sampled evenly from the
 [HierText](https://github.com/google-research-datasets/hiertext) validation split, whose training split is part of the
 [Scene Text OBB dataset](../datasets/obb/scene-text.md) that the YOLO26-Text detectors were trained on. The photos have
 a long side of 480 to 1600 pixels and return 107 words each on average with the default settings. Accuracy is word F1 in
@@ -328,11 +347,11 @@ milliseconds of the full `ocr(im0)` call for one already decoded image, includin
 
     | Model        | `paddleocr` | `tensorrt` | `en_PP-OCRv5_mobile_rec` | `latin_PP-OCRv5_mobile_rec` |
     | ------------ | ----------- | ---------- | ------------------------ | --------------------------- |
-    | YOLO26n-Text | **73.6**    | **73.6**   | 69.8                     | 69.9                        |
-    | YOLO26s-Text | **75.2**    | **75.2**   | 71.5                     | 71.5                        |
-    | YOLO26m-Text | **76.5**    | **76.5**   | 72.9                     | 72.4                        |
-    | YOLO26l-Text | **76.6**    | **76.6**   | 72.5                     | 72.2                        |
-    | YOLO26x-Text | **77.4**    | **77.4**   | 73.1                     | 73.0                        |
+    | YOLO26n-Text | **73.6**    | **73.6**   | 69.8                     | 70.0                        |
+    | YOLO26s-Text | **75.2**    | **75.2**   | 71.5                     | 71.6                        |
+    | YOLO26m-Text | **76.5**    | **76.5**   | 72.9                     | 72.5                        |
+    | YOLO26l-Text | **76.6**    | **76.6**   | 72.6                     | 72.2                        |
+    | YOLO26x-Text | 77.4        | **77.5**   | 73.1                     | 73.0                        |
 
 === "Latency by recognizer"
 
@@ -377,20 +396,20 @@ milliseconds of the full `ocr(im0)` call for one already decoded image, includin
 
 - **Word count** set the latency more than the model did: YOLO26x-Text took 64.7 ms on photos with 50 or fewer words and
   171.6 ms on photos with more than 150, while the detector alone took 6.9 to 16.4 ms.
-- **`recognizer="tensorrt"`** matched ONNX Runtime's word F1 to one decimal for all five models. With YOLO26x-Text it
-  read 322 of 32,022 words differently from ONNX Runtime, and 160 of 32,019 differently between two runs with separately
-  built engines; ONNX Runtime repeated all 32,022.
+- **`recognizer="tensorrt"`** matched ONNX Runtime's word F1 within 0.02 points for all five models. With YOLO26x-Text
+  it read 330 of 32,045 words differently from ONNX Runtime, and 168 of 32,046 differently between two runs with
+  separately built engines; ONNX Runtime repeated all 32,045.
 
 ## Dependencies and Licenses
 
-| Component       | Required                                              | Role                                                         | License                |
-| --------------- | ----------------------------------------------------- | ------------------------------------------------------------ | ---------------------- |
-| Ultralytics     | Yes                                                   | YOLO detection, crop geometry, and result orchestration      | AGPL-3.0               |
-| ONNX Runtime    | For all but callables and `"tensorrt"` on NVIDIA GPUs | Recognition runtime, 1.26+ on Python 3.11+                   | MIT                    |
-| PP-OCRv6 medium | For `"paddleocr"` and `"tensorrt"`                    | Recognition weights from the Ultralytics assets release      | Apache-2.0             |
-| PP-OCRv5 mobile | For a PP-OCRv5 language model name                    | Language recognition weights from the Ultralytics assets     | Apache-2.0             |
-| TensorRT        | Only for `recognizer="tensorrt"`                      | FP16 PP-OCRv6 engine on NVIDIA GPUs, instead of ONNX Runtime | NVIDIA proprietary     |
-| Custom callable | No                                                    | User-owned recognition integration                           | Defined by the backend |
+| Component       | Required                                              | Role                                                         | License                                                       |
+| --------------- | ----------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------- |
+| Ultralytics     | Yes                                                   | YOLO detection, crop geometry, and result orchestration      | AGPL-3.0 or [Enterprise](https://www.ultralytics.com/license) |
+| ONNX Runtime    | For all but callables and `"tensorrt"` on NVIDIA GPUs | Recognition runtime, 1.26+ on Python 3.11+                   | MIT                                                           |
+| PP-OCRv6 medium | For `"paddleocr"` and `"tensorrt"`                    | Recognition weights from the Ultralytics assets release      | Apache-2.0                                                    |
+| PP-OCRv5 mobile | For a PP-OCRv5 language model name                    | Language recognition weights from the Ultralytics assets     | Apache-2.0                                                    |
+| TensorRT        | Only for `recognizer="tensorrt"`                      | FP16 PP-OCRv6 engine on NVIDIA GPUs, instead of ONNX Runtime | NVIDIA proprietary                                            |
+| Custom callable | No                                                    | User-owned recognition integration                           | Defined by the backend                                        |
 
 PP-OCRv6 and PP-OCRv5 weights download on first use. Review the model card, such as
 [PP-OCRv6 medium](https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec) or
@@ -425,10 +444,10 @@ separate input when frame-by-frame OCR is required.
 ### Can I run PP-OCRv6 recognition with TensorRT?
 
 Yes, on NVIDIA GPUs: `solutions.OCR(recognizer="tensorrt")` lowered the full call from 106.3 ms to 57.7 ms per image
-with YOLO26x-Text in the [benchmarks](#benchmarks), at the same word F1 to one decimal and with 322 of 32,022 words read
-differently from ONNX Runtime. The first run builds an FP16 TensorRT engine (about 30 seconds) and caches it next to the
-PP-OCRv6 model for each TensorRT version and GPU architecture. The default `recognizer="paddleocr"` builds nothing and
-starts in about a second. Without an NVIDIA GPU, `"tensorrt"` runs PP-OCRv6 on ONNX Runtime.
+with YOLO26x-Text in the [benchmarks](#benchmarks), at the same word F1 within 0.01 points and with 330 of 32,045
+words read differently from ONNX Runtime. The first run builds an FP16 TensorRT engine (about 30 seconds) and caches it
+next to the PP-OCRv6 model for each TensorRT version and GPU architecture. The default `recognizer="paddleocr"` builds
+nothing and starts in about a second. Without an NVIDIA GPU, `"tensorrt"` runs PP-OCRv6 on ONNX Runtime.
 
 ### Which YOLO26-Text model and recognizer should I use for OCR?
 
@@ -447,3 +466,7 @@ inside every detected box and returns it in `result.texts`, with no manual cropp
 You can export the YOLO detector with the normal [Export mode](../modes/export.md), but the PP-OCRv6 or custom
 recognizer is **not** embedded in the ONNX, TensorRT, or other detector artifact. Deploy the exported detector and recognition
 runtime as separate components, or keep this Python composition layer.
+
+### Can I use YOLO26 OCR in a commercial product?
+
+The Ultralytics part of the OCR pipeline, including the YOLO26-Text detector, is available under AGPL-3.0 and the Ultralytics Enterprise License. If you use it in a product you keep closed-source, you need an Ultralytics Enterprise License. This applies unless you hold rights to use Ultralytics YOLO under a separate agreement with Ultralytics or one of its authorized licensees. The AGPL-3.0 route means open-sourcing your entire project under AGPL-3.0. The recognition weights and runtimes have their own licenses, listed in the [dependencies and licenses table](#dependencies-and-licenses). The [license checker for OCR products](https://www.ultralytics.com/license#license-qualification-survey) recommends a license for your use case in a few questions.

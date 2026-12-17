@@ -7,14 +7,14 @@ import glob
 import math
 import os
 import time
-import urllib
 from dataclasses import dataclass
 from functools import partial
 from io import BytesIO
 from multiprocessing.pool import ThreadPool
 from pathlib import Path
-from threading import Thread
+from threading import Condition, Thread
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import cv2
 import numpy as np
@@ -22,9 +22,11 @@ import torch
 from PIL import Image, ImageOps
 
 from ultralytics.data.utils import FORMATS_HELP_MSG, IMG_FORMATS, VID_FORMATS, tile_windows
-from ultralytics.utils import IS_COLAB, IS_KAGGLE, LOGGER, NUM_THREADS, REQUEST_HEADERS, ops
+from ultralytics.utils import IS_JUPYTER, LOGGER, NUM_THREADS, REQUEST_HEADERS, ops
 from ultralytics.utils.checks import check_requirements
 from ultralytics.utils.patches import PIL_FALLBACK_SUFFIXES, imread
+
+YOUTUBE_HOSTS = {"www.youtube.com", "youtube.com", "youtu.be"}
 
 
 @dataclass
@@ -73,8 +75,10 @@ class LoadStreams:
         vid_stride (int): Video frame-rate stride.
         buffer (bool): Whether to buffer input streams.
         running (bool): Flag to indicate if the streaming thread is running.
+        new_frame (Condition): Signaled by reader threads after storing a frame, waking a waiting consumer at once.
         mode (str): Set to 'stream' indicating real-time capture.
-        imgs (list[list[np.ndarray]]): List of image frames for each stream.
+        imgs (list[list[tuple[np.ndarray, int]]]): Buffered images paired with source frame indices.
+        frame_steps (list[int]): Source frame distance between delivered images for each stream.
         fps (list[float]): List of FPS for each stream.
         frames (list[int]): List of total frames for each stream.
         threads (list[Thread]): List of threads for each stream.
@@ -116,13 +120,14 @@ class LoadStreams:
         torch.backends.cudnn.benchmark = True  # faster for fixed-size inference
         self.buffer = buffer  # buffer input streams
         self.running = True  # running flag for Thread
+        self.new_frame = Condition()
         self.mode = "stream"
         self.vid_stride = vid_stride  # video frame-rate stride
         self.cv2_flag = cv2.IMREAD_GRAYSCALE if channels == 1 else cv2.IMREAD_COLOR  # grayscale or color (BGR)
 
         if os.path.isfile(sources):
             with open(sources, encoding="utf-8") as f:
-                sources = f.read().rsplit()
+                sources = [s for s in map(str.strip, f) if s]  # one source per line, paths may contain spaces
             if not sources:
                 raise FileNotFoundError(f"No streams found in {f.name}. {FORMATS_HELP_MSG}")
         else:
@@ -133,25 +138,30 @@ class LoadStreams:
         self.frames = [0] * n
         self.threads = [None] * n
         self.caps = [None] * n  # video capture objects
-        self.imgs = [[] for _ in range(n)]  # images
+        self.imgs = [[] for _ in range(n)]  # images paired with their source frame indices
+        self.frame_indices = [0] * n
+        self.frame_steps = [vid_stride] * n
         self.shape = [[] for _ in range(n)]  # image shapes
         self.sources = [ops.clean_str(x).replace(os.sep, "_") for x in sources]  # clean source names for later
         try:
             for i, s in enumerate(sources):  # index, source
                 # Start thread to read frames from video stream
                 st = f"{i + 1}/{n}: {s}... "
-                if urllib.parse.urlparse(s).hostname in {"www.youtube.com", "youtube.com", "youtu.be"}:  # YouTube video
-                    # YouTube format i.e. 'https://www.youtube.com/watch?v=Jsn8D3aC840' or 'https://youtu.be/Jsn8D3aC840'
+                if urlsplit(s).hostname in YOUTUBE_HOSTS:
                     s = get_best_youtube_url(s)
+                    if not s:
+                        raise ConnectionError(f"{st}No MP4 video stream found")
                 s = int(s) if s.isnumeric() else s  # i.e. s = '0' local webcam
-                if s == 0 and (IS_COLAB or IS_KAGGLE):
+                if s == 0 and IS_JUPYTER:
                     raise NotImplementedError(
                         "'source=0' webcam not supported in Colab and Kaggle notebooks. "
                         "Try running 'source=0' in a local environment."
                     )
                 self.caps[i] = cv2.VideoCapture(s)  # store video capture object
                 if not self.caps[i].isOpened():
-                    raise ConnectionError(f"{st}Failed to open {s}")
+                    raise ConnectionError(
+                        f"{st}Failed to open stream. Pass a stream or a direct link to an image or video file, not a web page."
+                    )
                 w = int(self.caps[i].get(cv2.CAP_PROP_FRAME_WIDTH))
                 h = int(self.caps[i].get(cv2.CAP_PROP_FRAME_HEIGHT))
                 fps = self.caps[i].get(cv2.CAP_PROP_FPS)  # warning: may return 0, nan or a 90 kHz RTP clock rate
@@ -162,9 +172,9 @@ class LoadStreams:
 
                 success, im = self.caps[i].read()  # guarantee first frame
                 if not success or im is None:
-                    raise ConnectionError(f"{st}Failed to read images from {s}")
+                    raise ConnectionError(f"{st}Failed to read images from stream")
                 im = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)[..., None] if self.cv2_flag == cv2.IMREAD_GRAYSCALE else im
-                self.imgs[i].append(im)
+                self.imgs[i].append((im, 0))
                 self.shape[i] = im.shape
                 self.threads[i] = Thread(target=self.update, args=([i, self.caps[i], s]), daemon=True)
                 LOGGER.info(f"{st}Success ✅ ({self.frames[i]} frames of shape {w}x{h} at {self.fps[i]:.2f} FPS)")
@@ -195,10 +205,12 @@ class LoadStreams:
                         cap.open(stream)  # re-open stream if signal was lost
                     elif self.cv2_flag == cv2.IMREAD_GRAYSCALE:
                         im = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)[..., None]
-                    if self.buffer:
-                        self.imgs[i].append(im)
-                    else:
-                        self.imgs[i] = [im]
+                    with self.new_frame:
+                        if self.buffer:
+                            self.imgs[i].append((im, n))
+                        else:
+                            self.imgs[i] = [(im, n)]
+                        self.new_frame.notify()
             else:
                 time.sleep(0.01)  # wait until the buffer has room
 
@@ -226,25 +238,19 @@ class LoadStreams:
         self.count += 1
 
         images = []
-        for i, x in enumerate(self.imgs):
-            # Wait until a frame is available in each buffer
-            while not x:
-                if not self.threads[i].is_alive():
-                    self.close()
-                    raise StopIteration
-                time.sleep(1 / min(self.fps))
-                x = self.imgs[i]
-                if not x:
-                    LOGGER.warning(f"Waiting for stream {i}")
-
-            # Get and remove the first frame from imgs buffer
-            if self.buffer:
-                images.append(x.pop(0))
-
-            # Get the last frame, and clear the rest from the imgs buffer
-            else:
-                images.append(x.pop(-1) if x else np.zeros(self.shape[i], dtype=np.uint8))
-                x.clear()
+        for i in range(self.bs):
+            with self.new_frame:  # wait until a frame is available in each buffer, waking as soon as one is stored
+                while not self.imgs[i] and self.threads[i].is_alive():
+                    if not self.new_frame.wait(1 / min(self.fps)):
+                        LOGGER.warning(f"Waiting for stream {i}")
+                frame = self.imgs[i].pop(0) if self.imgs[i] else None  # unbuffered readers store only the latest
+            if frame is None:  # the reader stopped
+                self.close()  # outside the lock, which the reader threads being joined may need
+                raise StopIteration
+            image, frame_index = frame
+            images.append(image)
+            self.frame_steps[i] = max(self.vid_stride, frame_index - self.frame_indices[i])
+            self.frame_indices[i] = frame_index
 
         return self.sources, images, [""] * self.bs
 
@@ -428,8 +434,8 @@ class LoadImagesAndVideos:
         self.vid_stride = vid_stride  # video frame-rate stride
         self.bs = batch
         self.cv2_flag = {1: cv2.IMREAD_GRAYSCALE, 3: cv2.IMREAD_COLOR}.get(channels, cv2.IMREAD_UNCHANGED)
-        if any(videos):
-            self._new_video(videos[0])  # new video
+        if videos and not images:  # mixed sources open the first video after the images
+            self._new_video(videos[0])
         else:
             self.cap = None
         if self.nf == 0:
@@ -536,7 +542,9 @@ class LoadPilAndNumpy:
         paths (list[str]): List of image paths or autogenerated filenames.
         im0 (list[np.ndarray]): List of images stored as Numpy arrays.
         mode (str): Type of data being processed, set to 'image'.
-        bs (int): Batch size, equivalent to the length of `im0`.
+        bs (int): Batch size, the length of `im0` unless a predictor that runs one image at a time lowers it to 1.
+        frame (int): 1-based index of the last image yielded, the frame a SAM video predictor tracks.
+        frames (int): Number of images, the frame count when a SAM video predictor tracks them as one sequence.
 
     Methods:
         _single_check: Validate and format a single image to a Numpy array.
@@ -567,7 +575,7 @@ class LoadPilAndNumpy:
         self.paths = [getattr(im, "filename", "") or f"image{i}.jpg" for i, im in enumerate(im0)]
         self.im0 = [self._single_check(im, channels) for im in im0]
         self.mode = "image"
-        self.bs = len(self.im0)
+        self.bs = self.frames = len(self.im0)
         self.count = 0
 
     @staticmethod
@@ -618,11 +626,12 @@ class LoadPilAndNumpy:
         return len(self.im0)
 
     def __next__(self) -> tuple[list[str], list[np.ndarray], list[str]]:
-        """Return the next batch of images, paths, and metadata for processing."""
-        if self.count == 1:  # loop only once as it's batch inference
+        """Return the next `bs` images with their paths and metadata, all images in one batch by default."""
+        if self.count >= len(self.im0):
             raise StopIteration
-        self.count += 1
-        return self.paths, self.im0, [""] * self.bs
+        i = self.count
+        self.count = self.frame = i + self.bs
+        return self.paths[i : self.count], self.im0[i : self.count], [""] * self.bs
 
     def __iter__(self):
         """Iterate through PIL/numpy images, yielding paths, raw images, and metadata for processing."""
@@ -740,53 +749,40 @@ def autocast_list(source: list[Any]) -> list[Image.Image | np.ndarray]:
     return files
 
 
-def get_best_youtube_url(url: str, method: str = "pytube") -> str | None:
-    """Retrieve the URL of the best quality MP4 video stream from a given YouTube video.
+def get_best_youtube_url(url: str) -> str | None:
+    """Get the highest-resolution direct MP4 video stream for a public YouTube video.
 
     Args:
-        url (str): The URL of the YouTube video.
-        method (str): The method to use for extracting video info. Options are "pytube", "pafy", and "yt-dlp".
+        url (str): YouTube watch, short, embed or Shorts URL.
 
     Returns:
-        (str | None): The URL of the best quality MP4 video stream, or None if no suitable stream is found.
+        (str | None): The video-only MP4 URL, or None if no direct stream is available.
 
     Examples:
-        >>> url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-        >>> best_url = get_best_youtube_url(url)
-        >>> print(best_url)
-        https://rr4---sn-q4flrnek.googlevideo.com/videoplayback?expire=...
-
-    Notes:
-        - Requires additional libraries based on the chosen method: pytubefix, pafy, or yt-dlp.
-        - For the "yt-dlp" method, it looks for formats with video codec, no audio, and *.mp4 extension.
+        >>> best_url = get_best_youtube_url("https://youtu.be/G17sBkb38XQ")
     """
-    if method == "pytube":
-        # Switched from pytube to pytubefix to resolve https://github.com/pytube/pytube/issues/1954
-        check_requirements("pytubefix>=6.5.2")
-        from pytubefix import YouTube
+    import requests
 
-        stream = (
-            YouTube(url).streams.filter(file_extension="mp4", only_video=True).order_by("resolution").desc().first()
-        )
-        if stream:
-            return stream.url
+    parsed = urlsplit(url)
+    video_id = parsed.path.rstrip("/").rsplit("/", 1)[-1]
+    if video_id == "watch":
+        video_id = parse_qs(parsed.query).get("v", [""])[0]
 
-    elif method == "pafy":
-        check_requirements(("pafy", "youtube_dl==2020.12.2"))
-        import pafy
+    # The anonymous player needs visitor data to return direct video URLs.
+    api = "https://www.youtube.com/youtubei/v1"
+    client = {"clientName": "VISIONOS", "clientVersion": "1.02"}
+    payload = {"context": {"client": client}}
+    with requests.Session() as session:
+        visitor = session.post(f"{api}/visitor_id", json=payload, timeout=10)
+        visitor.raise_for_status()
+        client["visitorData"] = visitor.json()["responseContext"]["visitorData"]
+        player = session.post(f"{api}/player", json={**payload, "videoId": video_id}, timeout=10)
+        player.raise_for_status()
 
-        return pafy.new(url).getbestvideo(preftype="mp4").url
-
-    elif method == "yt-dlp":
-        check_requirements("yt-dlp")
-        import yt_dlp
-
-        with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
-            info_dict = ydl.extract_info(url, download=False)  # extract info
-        for f in reversed(info_dict.get("formats", [])):  # reversed because best is usually last
-            # Find a format with video codec, no audio, *.mp4 extension
-            if f["vcodec"] != "none" and f["acodec"] == "none" and f["ext"] == "mp4":
-                return f.get("url")
+    formats = player.json().get("streamingData", {}).get("adaptiveFormats", [])
+    # Preserve the last stream at a given resolution when multiple codecs tie.
+    videos = (f for f in reversed(formats) if f["mimeType"].startswith("video/mp4") and f.get("url"))
+    return max(videos, key=lambda f: f["height"], default={}).get("url")
 
 
 # Define constants

@@ -52,6 +52,18 @@ keywords: Ultralytics, metrics, model validation, performance analysis, IoU, con
 
 <br><br><hr><br>
 
+## ::: ultralytics.utils.metrics._box_intersection
+
+<br><br><hr><br>
+
+## ::: ultralytics.utils.metrics._polygon_intersection
+
+<br><br><hr><br>
+
+## ::: ultralytics.utils.metrics._match_iou
+
+<br><br><hr><br>
+
 ## ::: ultralytics.utils.metrics.box_iou
 
 <br><br><hr><br>
@@ -61,6 +73,10 @@ keywords: Ultralytics, metrics, model validation, performance analysis, IoU, con
 <br><br><hr><br>
 
 ## ::: ultralytics.utils.metrics.mask_iou
+
+<br><br><hr><br>
+
+## ::: ultralytics.utils.metrics._mask_areas
 
 <br><br><hr><br>
 
@@ -93,6 +109,10 @@ keywords: Ultralytics, metrics, model validation, performance analysis, IoU, con
 <br><br><hr><br>
 
 ## ::: ultralytics.utils.metrics.plot_mc_curve
+
+<br><br><hr><br>
+
+## ::: ultralytics.utils.metrics._plot_curve
 
 <br><br><hr><br>
 

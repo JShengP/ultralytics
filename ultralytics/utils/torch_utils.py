@@ -27,6 +27,7 @@ from ultralytics.utils import (
     ARM64,
     DEFAULT_CFG_DICT,
     DEFAULT_CFG_KEYS,
+    IS_JUPYTER,
     LOCAL_RANK,
     LOGGER,
     MACOS,
@@ -36,6 +37,7 @@ from ultralytics.utils import (
     TORCHVISION_VERSION,
     WINDOWS,
     colorstr,
+    cpu_threads,
 )
 from ultralytics.utils.checks import check_requirements, check_version
 from ultralytics.utils.cpu import CPUInfo
@@ -219,7 +221,9 @@ def parse_device(device: str | int | list | tuple | torch.device = "") -> str:
     # Visible physical ids normalized like requested ids and truncated to the torch device count, mirroring CUDA's
     # atoi-style parsing and its stop at the first invalid CVD entry
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").replace(" ", "")
-    visible = [str(int(x)) if x.isdigit() else x for x in cvd.split(",") if x][: torch.cuda.device_count()]
+    visible = [str(int(x)) if x.isdigit() else x for x in cvd.split(",") if x]
+    if visible and any(x.isdigit() for x in device):  # only numeric requests read it; counting GPUs initializes CUDA
+        visible = visible[: torch.cuda.device_count()]
     indices = [x for x in device.split(",") if x.isdigit()]  # requested ids, excluding '-1' and non-numeric tokens
     if indices and all(x in visible for x in indices) and any(int(x) >= torch.cuda.device_count() for x in indices):
         # Ids exceeding the torch device count can only be physical GPU ids under an external CUDA_VISIBLE_DEVICES
@@ -329,8 +333,13 @@ def select_device(device="", newline=False, verbose=True):
         if not (torch.cuda.is_available() and valid):
             LOGGER.info(s)
             install = (
-                "See https://pytorch.org/get-started/locally/ for up-to-date torch install instructions if no "
-                "CUDA devices are seen by torch.\n"
+                (
+                    "Enable a GPU with 'Runtime > Change runtime type > T4 GPU' in Colab or 'Settings > Accelerator' in "
+                    "Kaggle, then rerun your notebook.\n"
+                    if IS_JUPYTER
+                    else "See https://pytorch.org/get-started/locally/ for up-to-date torch install instructions if no "
+                    "CUDA devices are seen by torch.\n"
+                )
                 if torch.cuda.device_count() == 0
                 else ""
             )
@@ -361,7 +370,8 @@ def select_device(device="", newline=False, verbose=True):
         arg = "cpu"
 
     if arg in {"cpu", "mps"}:
-        torch.set_num_threads(NUM_THREADS)  # reset OMP_NUM_THREADS for cpu training
+        # reset OMP_NUM_THREADS for cpu training; torch<1.9 CPU kernels return wrong batch-1 outputs at 8+ threads
+        torch.set_num_threads(cpu_threads(NUM_THREADS if TORCH_1_9 else min(NUM_THREADS, 7)))
     if arg == "cpu" and MACOS and ARM64 and TORCH_2_3:
         torch.backends.nnpack.set_flags(False)  # NNPACK conv2d at batch>=16 is 6x slower than im2col on Apple silicon
     if verbose:
@@ -720,18 +730,17 @@ def copy_attr(a, b, include=(), exclude=()):
             setattr(a, k, v)
 
 
-def intersect_dicts(da, db, exclude=()):
-    """Return a dictionary of intersecting keys with matching shapes, excluding 'exclude' keys, using da values.
+def intersect_dicts(da, db):
+    """Return da values for keys in both dictionaries whose shapes match apart from size-1 dimensions, shaped as in db.
 
     Args:
         da (dict): First dictionary.
         db (dict): Second dictionary.
-        exclude (tuple, optional): Keys to exclude.
 
     Returns:
         (dict): Dictionary of intersecting keys with matching shapes.
     """
-    return {k: v for k, v in da.items() if k in db and all(x not in k for x in exclude) and v.shape == db[k].shape}
+    return {k: v.reshape_as(db[k]) for k, v in da.items() if k in db and v.squeeze().shape == db[k].squeeze().shape}
 
 
 def is_parallel(model):
@@ -1036,7 +1045,7 @@ def cuda_memory_usage(device=None):
         yield info
 
 
-def profile_ops(input, ops, n=10, device=None, max_num_obj=0):
+def profile_ops(input, ops, n=10, device=None, max_num_obj=0, max_memory=None):
     """Ultralytics speed, memory and FLOPs profiler.
 
     Args:
@@ -1046,6 +1055,8 @@ def profile_ops(input, ops, n=10, device=None, max_num_obj=0):
         device (str | torch.device, optional): Device to profile on.
         max_num_obj (int, optional): Maximum number of objects per image used to simulate training-loss memory for
             AutoBatch. Requires `ops` to have `stride` and `names` attributes. 0 disables the simulation.
+        max_memory (float, optional): Skip the remaining inputs, for every op, once a result uses more than this many
+            GiB. Assumes inputs ascend in size, so later ones need more.
 
     Returns:
         (list): Profile results for each input and operation pair, each either a list of [parameters, GFLOPs, memory
@@ -1074,6 +1085,8 @@ def profile_ops(input, ops, n=10, device=None, max_num_obj=0):
     if accelerator is not None:
         accelerator.empty_cache()
     for x in input if isinstance(input, list) else [input]:
+        if max_memory is not None and any(r and r[2] > max_memory for r in results):
+            break  # inputs ascend in size, so the rest need more
         x = x.to(device)
         x.requires_grad = True
         for m in ops if isinstance(ops, list) else [ops]:

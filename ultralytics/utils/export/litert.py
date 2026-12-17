@@ -11,7 +11,7 @@ from pathlib import Path
 
 import torch
 
-from ultralytics.nn.modules import Classify, Detect
+from ultralytics.nn.modules import Classify, Depth, Detect
 from ultralytics.utils import LOGGER
 from ultralytics.utils.export.engine import _NormalizeCoords
 
@@ -40,11 +40,12 @@ def torch2litert(
 ) -> str:
     """Export a PyTorch model to LiteRT format using litert_torch, with optional INT8 quantization.
 
-    Three INT8 schemes are supported via ``quantize``: ``8`` applies static INT8 (int8 weights + int8 activations, with
-    FP32 Detect and Classify head outputs) and ``'w8a16'`` applies static INT8 weights with int16 activations, both
-    requiring a ``calibration_dataset``; ``'w8a32'`` applies dynamic/weight-only INT8 (int8 weights + FP32 activations)
-    and needs no calibration. ``None``/``32`` exports FP32. FP16 is not exported as a separate model: LiteRT runs an
-    FP32 model in FP16 at runtime via the GPU delegate (FP16 by default) or the XNNPACK ``FORCE_FP16`` flag on ARM.
+    Three INT8 schemes are supported via ``quantize``: ``8`` applies static INT8 (int8 weights + int8 activations) and
+    ``'w8a16'`` static INT8 weights with int16 activations, both with FP32 Detect, Depth, and Classify head outputs plus
+    the upsample-and-add steps of the Depth decoder, and both requiring a ``calibration_dataset``; ``'w8a32'`` applies
+    dynamic/weight-only INT8 (int8 weights + FP32 activations) and needs no calibration. ``None``/``32`` exports FP32.
+    FP16 is not exported as a separate model: LiteRT runs an FP32 model in FP16 at runtime via the GPU delegate (FP16 by
+    default) or the XNNPACK ``FORCE_FP16`` flag on ARM.
 
     Args:
         model (torch.nn.Module): The PyTorch model to export.
@@ -62,10 +63,7 @@ def torch2litert(
     """
     from ultralytics.utils.checks import check_requirements
 
-    # typer<0.29 on Python 3.14: see the export-litert extra in pyproject.toml
-    check_requirements(
-        ("litert-torch>=0.10.0", "ai-edge-litert>=2.3.0"), constrain=("typer<0.29.0; python_version >= '3.14'",)
-    )
+    check_requirements("litert-torch>=0.11.0")  # brings matching ai-edge-litert and litert-quantizer versions
     import litert_torch
 
     static_int8 = quantize == 8
@@ -101,13 +99,11 @@ def torch2litert(
     )
     edge_model = litert_torch.convert(model.eval(), (im,))  # export wrappers default to training mode
     tflite_file = file.with_name(f"{file.stem}{quant_tag}.tflite")
-    edge_model.export(tflite_file)
-
     if static_int8 or static_int16 or dynamic_int8:
-        check_requirements("ai-edge-quantizer>=0.10.0")
-        from ai_edge_quantizer import calibrator, qtyping, quantizer, recipe
+        from litert_quantizer import calibrator, qtyping, quantizer, recipe
 
-        qt = quantizer.Quantizer(str(tflite_file))
+        tflite_file.parent.mkdir(parents=True, exist_ok=True)  # litert-quantizer, unlike export(), creates no folders
+        qt = quantizer.Quantizer(edge_model.model_content())  # quantize in memory, no FP32 file to overwrite
         if static_int8 or static_int16:  # static schemes calibrate over representative images
             act = "int8" if static_int8 else "int16"
             LOGGER.info(f"{prefix} applying static quantization (int8 weights + {act} activations)...")
@@ -122,10 +118,11 @@ def torch2litert(
                 qt.update_quantization_recipe(
                     regex=".*", operation_name=op, algorithm_key=recipe.AlgorithmName.NO_QUANTIZE
                 )
-            if static_int8 and any(isinstance(m, (Classify, Detect)) for m in model.modules()):
-                # Keep head output convs and decode float: int8 clips class logits and one output scale coarsens boxes
+            if any(isinstance(m, (Classify, Depth, Detect)) for m in model.modules()):
+                # Keep head output convs and decode float: calibrated ranges clip class logits and depth, one int8
+                # scale coarsens boxes. Depth's ConvTranspose2d upsampling stays quantized like Conv and Proto for NPUs
                 qt.update_quantization_recipe(
-                    regex=r"\.modules\.head\.(?!.*ultralytics\.nn\.modules\.(conv\.|block\.Proto))"
+                    regex=r"\.modules\.head\.(?!.*(ultralytics\.nn\.modules\.(conv\.|block\.Proto)|ConvTranspose2d))"
                     r"|_NormalizeCoords;|serving_default_output_",
                     operation_name=qtyping.TFLOperationName.ALL_SUPPORTED,
                     algorithm_key=recipe.AlgorithmName.NO_QUANTIZE,
@@ -143,6 +140,8 @@ def torch2litert(
             LOGGER.info(f"{prefix} applying dynamic INT8 quantization (int8 weights + FP32 activations)...")
             qt.load_quantization_recipe(recipe.dynamic_wi8_afp32())
             qt.quantize().export_model(str(tflite_file), overwrite=True)
+    else:
+        edge_model.export(tflite_file)
 
     # Embed metadata as a JSON entry appended to the .tflite (zip-tolerant flatbuffer), so the model is a single
     # self-contained file that LiteRTBackend reads back at load time.

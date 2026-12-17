@@ -163,7 +163,7 @@ Logging, checkpoints, plotting, and file management are important when training 
 
 - **Logging**: Track the model's progress and diagnose issues using libraries like [TensorBoard](../integrations/tensorboard.md) or by writing to a file.
 - **Checkpoints**: Save the model at regular intervals to resume training or experiment with different configurations.
-- **Plotting**: Visualize performance and training progress using libraries like Matplotlib or TensorBoard.
+- **Plotting**: View the saved SVG charts or follow training progress in TensorBoard.
 - **File management**: Organize files generated during training, such as checkpoints, log files, and plots, for easy access and analysis.
 
 Effective management of these aspects helps track progress and makes debugging and optimization easier.
@@ -175,6 +175,8 @@ Effective management of these aspects helps track progress and makes debugging a
 | `exist_ok` | `False` | Determines whether to overwrite an existing experiment directory. `True` allows overwriting; `False` prevents it.                                                                                                                                                                                                                                                   |
 | `plots`    | `True`  | Controls the generation and saving of training and validation plots. Set to `True` to create plots like loss curves, [precision](https://www.ultralytics.com/glossary/precision)-[recall](https://www.ultralytics.com/glossary/recall) curves, and sample predictions for visual tracking of performance.                                                           |
 | `save`     | `True`  | Enables saving training checkpoints and final model weights. Set to `True` to save model states periodically, allowing training resumption or model deployment.                                                                                                                                                                                                     |
+
+[Where Training Results Are Saved](../modes/train.md#where-training-results-are-saved) shows the folder these arguments build and the files each run writes.
 
 ## Custom Configuration File
 

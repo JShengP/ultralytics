@@ -11,7 +11,7 @@ keywords: Ultralytics Platform, YOLO inference, inference API, predict, object d
 [Ultralytics Platform](https://platform.ultralytics.com) lets you test a trained YOLO model on your own images from its
 `Predict` tab, then call it over REST from shared or dedicated endpoints.
 
-![Ultralytics Platform Model Predict Tab With Detections Overlay](https://cdn.ul.run/i/563ca77d653d3486e8bf796e3c42016f.avif)<!-- screenshot -->
+![Ultralytics Platform Model Predict Tab With Detections Overlay](https://cdn.ul.run/i/453e43098a80567abbd059750bdd7836.avif)<!-- screenshot -->
 
 ## Predict Tab
 
@@ -24,7 +24,7 @@ Every model with weights includes a `Predict` tab for browser-based inference:
 
 Models without weights show an empty state instead — train the model or upload weights first.
 
-![Ultralytics Platform Predict Tab Image Upload Dropzone](https://cdn.ul.run/i/d6707bfab821116f76af77008cc0cbea.avif)<!-- screenshot -->
+![Ultralytics Platform Predict Tab Image Upload Dropzone](https://cdn.ul.run/i/ff6d811a1adde786705a8398767eba98.avif)<!-- screenshot -->
 
 ### Input Methods
 
@@ -95,7 +95,7 @@ Inference results display the output appropriate to the model task: boxes, masks
 classification scores, semantic coverage, or a depth map. Object results use the dataset class colors when available.
 The panel also shows preprocess, inference, postprocess, and network timing.
 
-![Ultralytics Platform Predict Tab Results With Detections And Speed Stats](https://cdn.ul.run/i/0b6527198496efaf3909937fba1b546e.avif)<!-- screenshot -->
+![Ultralytics Platform Model Predict Tab With Detections Overlay](https://cdn.ul.run/i/453e43098a80567abbd059750bdd7836.avif)<!-- screenshot -->
 
 The results panel shows:
 
@@ -121,7 +121,7 @@ their decoder.
 
 Adjust inference behavior with the three sliders below the image (depth models show only **Image Size**):
 
-![Ultralytics Platform Predict Tab Parameters Sliders](https://cdn.ul.run/i/f0d05f100408a6e5fc4fb6496ed9615d.avif)<!-- screenshot -->
+![Ultralytics Platform Predict Tab Parameters Sliders](https://cdn.ul.run/i/6a4b4510cbf7c842cba078f3d681ae42.avif)<!-- screenshot -->
 
 | Parameter      | Range                     | Default | Description                  |
 | -------------- | ------------------------- | ------- | ---------------------------- |
@@ -245,7 +245,7 @@ POST https://YOUR_DEPLOYMENT_URL.run.app/predict
 Shared inference uses the Platform API with the model's full path:
 
 ```http
-POST https://platform.ultralytics.com/api/models/{owner}/{project}/{model}/predict
+POST https://api.ultralytics.com/v1/models/{owner}/{project}/{model}/predict
 ```
 
 Both accept the same `multipart/form-data` body and return the same response shape. With the
@@ -299,20 +299,17 @@ with open("image.jpg", "rb") as f:
     formData.append("iou", "0.5");
     formData.append("imgsz", "640");
 
-    const response = await fetch(
-      "https://YOUR_DEPLOYMENT_URL.run.app/predict",
-      {
+    const response = await fetch("https://YOUR_DEPLOYMENT_URL.run.app/predict", {
         method: "POST",
         headers: { Authorization: "Bearer YOUR_API_KEY" },
         body: formData,
-      }
-    );
+    });
 
     const result = await response.json();
     console.log(result);
     ```
 
-![Ultralytics Platform Predict Tab Code Examples Python Tab](https://cdn.ul.run/i/b73b37203502202ec46c6a4622880e89.avif)<!-- screenshot -->
+![Ultralytics Platform Predict Tab Code Examples Python Tab](https://cdn.ul.run/i/101981e889eb4d40e0a44dbffcd0c84c.avif)<!-- screenshot -->
 
 ### Request Parameters
 
@@ -361,7 +358,7 @@ with open("image.jpg", "rb") as f:
 }
 ```
 
-![Ultralytics Platform Predict Tab Json Response View](https://cdn.ul.run/i/c029c742eca35e11a8cb8297892c5b0e.avif)<!-- screenshot -->
+![Ultralytics Platform Predict Tab Json Response View](https://cdn.ul.run/i/013f559957a1368950011d05b32c6638.avif)<!-- screenshot -->
 
 ### Response Fields
 
@@ -387,10 +384,10 @@ Response format varies by task:
 
     ```json
     {
-      "class": 0,
-      "name": "person",
-      "confidence": 0.92,
-      "box": {"x1": 100, "y1": 50, "x2": 300, "y2": 400}
+        "class": 0,
+        "name": "person",
+        "confidence": 0.92,
+        "box": { "x1": 100, "y1": 50, "x2": 300, "y2": 400 }
     }
     ```
 
@@ -398,11 +395,11 @@ Response format varies by task:
 
     ```json
     {
-      "class": 0,
-      "name": "person",
-      "confidence": 0.92,
-      "box": {"x1": 100, "y1": 50, "x2": 300, "y2": 400},
-      "segments": {"x": [100, 150, ...], "y": [50, 60, ...]}
+        "name": "person",
+        "class": 0,
+        "confidence": 0.65,
+        "box": { "x1": 1, "y1": 550, "x2": 74, "y2": 872 },
+        "segments": { "x": [14, 27, 46, 57, 74, 1], "y": [872, 756, 753, 795, 768, 551] }
     }
     ```
 
@@ -410,15 +407,15 @@ Response format varies by task:
 
     ```json
     {
-      "results": [
-        {"class": 0, "name": "road", "pixel_ratio": 0.42},
-        {"class": 1, "name": "building", "pixel_ratio": 0.23}
-      ],
-      "semantic_mask": {
-        "shape": [1080, 1920],
-        "encoding": "png",
-        "data": "<base64 PNG>"
-      }
+        "results": [
+            { "class": 0, "name": "road", "pixel_ratio": 0.42 },
+            { "class": 1, "name": "building", "pixel_ratio": 0.23 }
+        ],
+        "semantic_mask": {
+            "shape": [1080, 1920],
+            "encoding": "png",
+            "data": "<base64 PNG>"
+        }
     }
     ```
 
@@ -428,15 +425,15 @@ Response format varies by task:
 
     ```json
     {
-      "results": [],
-      "depth": {
-        "shape": [480, 640],
-        "encoding": "png",
-        "data": "<base64 grayscale PNG>",
-        "min": 0.31,
-        "max": 79.9,
-        "bits": 8
-      }
+        "results": [],
+        "depth": {
+            "shape": [480, 640],
+            "encoding": "png",
+            "data": "<base64 grayscale PNG>",
+            "min": 0.31,
+            "max": 79.9,
+            "bits": 8
+        }
     }
     ```
 
@@ -458,15 +455,15 @@ Response format varies by task:
 
     ```json
     {
-      "class": 0,
-      "name": "person",
-      "confidence": 0.92,
-      "box": {"x1": 100, "y1": 50, "x2": 300, "y2": 400},
-      "keypoints": {
-        "x": [200, ...],
-        "y": [75, ...],
-        "visible": [0.95, ...]
-      }
+        "name": "person",
+        "class": 0,
+        "confidence": 0.86,
+        "box": { "x1": 49, "y1": 396, "x2": 239, "y2": 907 },
+        "keypoints": {
+            "x": [141, 148, 131, 152, 108, 159, 87, 185, 117, 162, 164, 153, 98, 168, 86, 189, 73],
+            "y": [445, 436, 436, 440, 439, 491, 492, 568, 567, 568, 551, 641, 643, 752, 753, 860, 862],
+            "visible": [0.99, 0.91, 1.0, 0.13, 0.98, 0.99, 1.0, 0.91, 0.96, 0.85, 0.93, 1.0, 1.0, 0.99, 0.99, 1.0, 0.99]
+        }
     }
     ```
 
@@ -476,10 +473,10 @@ Response format varies by task:
 
     ```json
     {
-      "results": [
-        {"class": 0, "name": "cat", "confidence": 0.95},
-        {"class": 1, "name": "dog", "confidence": 0.03}
-      ]
+        "results": [
+            { "class": 0, "name": "cat", "confidence": 0.95 },
+            { "class": 1, "name": "dog", "confidence": 0.03 }
+        ]
     }
     ```
 
@@ -489,26 +486,26 @@ Response format varies by task:
 
     ```json
     {
-      "class": 0,
-      "name": "ship",
-      "confidence": 0.89,
-      "box": {
-        "x1": 105,
-        "y1": 48,
-        "x2": 295,
-        "y2": 55,
-        "x3": 290,
-        "y3": 395,
-        "x4": 110,
-        "y4": 402
-      }
+        "class": 0,
+        "name": "ship",
+        "confidence": 0.89,
+        "box": {
+            "x1": 105,
+            "y1": 48,
+            "x2": 295,
+            "y2": 55,
+            "x3": 290,
+            "y3": 395,
+            "x4": 110,
+            "y4": 402
+        }
     }
     ```
 
 ## Rate Limits
 
-The shared model API is limited to **20 requests/minute** for each API key, signed-in caller, or anonymous IP. The
-Platform deployment predict route (`POST /api/deployments/{owner}/{deployment}/predict`) has the same limit. When
+The shared model API is limited to **300 requests/minute** for each account (shared by all of its API keys), and anonymous requests to a public model to **100 requests/minute** per IP address. The
+Platform deployment predict route (`POST /v1/deployments/{owner}/{deployment}/predict`) shares the account limit. When
 throttled, the API returns `429` with a `Retry-After` header. See the full
 [rate-limit reference](../api/index.md#rate-limits) for all endpoint categories.
 
@@ -537,7 +534,7 @@ Common error responses:
 Both inference methods accept video files:
 
 - **Dedicated endpoints** accept video files directly. Supported formats (up to 32 MB per request): ASF, AVI, GIF, M4V, MKV, MOV, MP4, MPEG, MPG, TS, WEBM, WMV. Results are returned per processed frame, and a request may run for up to 1 hour. See [dedicated endpoints](endpoints.md#request-parameters) for details.
-- **Shared inference** (`POST /api/models/{owner}/{project}/{model}/predict`) uses the same predict service and accepts
+- **Shared inference** (`POST /v1/models/{owner}/{project}/{model}/predict`) uses the same predict service and accepts
   the same video formats, but requests are limited to about 4.5 MB and time out after about 30 seconds, which suits
   only short clips. The browser **Predict** tab uploads images only, so use a [dedicated endpoint](endpoints.md) for
   video files, or [Live Camera Inference](#live-camera-inference) for a webcam or IP camera.
